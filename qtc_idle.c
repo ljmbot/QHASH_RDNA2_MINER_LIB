@@ -1,4 +1,4 @@
-/* libqtc_idle.so — QTC (QHash) miner as a Betelgeuse idle-miner library.
+/* libqtc_idle.so — QTC (QHash) miner for AMD RDNA2.
  *
  * Implements the pm_api.h surface (see idle_miner_api_spec.md v1.0) on top
  * of the qhash_rdna2_v2.cl search kernel (4-variable recurrence

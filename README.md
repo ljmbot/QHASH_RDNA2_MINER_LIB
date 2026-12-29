@@ -1,10 +1,9 @@
 # libqtc_idle.so — QTC idle-miner library
 
-A shared library implementing the Betelgeuse idle-miner interface
-(`pm_api.h`) so a Qubitcoin (QTC) QHash miner can run on the GPU
-only while the host engine is idle, and drain cleanly when the next
-request arrives. Built for AMD RDNA2 cards (gfx1030 / gfx1031, RX
-6600 / 6700 / 6800 series).
+A shared library for mining Qubitcoin (QTC) with the QHash algorithm
+on the GPU, only while the host engine is idle. It drains cleanly
+when the next request arrives. Built for AMD RDNA2 cards (gfx1030 /
+gfx1031, RX 6600 / 6700 / 6800 series).
 
 ## What's inside
 
@@ -27,6 +26,37 @@ request arrives. Built for AMD RDNA2 cards (gfx1030 / gfx1031, RX
   checked here (full target, zero-byte rule) before any submit.
   Included into `qtc_idle.c` at build time.
 - `pm_api.h` — the engine-facing ABI.
+
+## Quick start (Ubuntu)
+
+You need an AMD RX 6600, 6700 or 6800 series card (RDNA2) and ROCm
+installed. The build uses `hipcc`, so install the HIP packages from
+the ROCm apt repository (see <https://rocm.docs.amd.com>), then:
+
+```
+sudo apt update
+sudo apt install -y build-essential hipcc ocl-icd-opencl-dev zlib1g-dev python3 python3-numpy
+```
+
+`ocl-icd-opencl-dev` provides the OpenCL headers and runtime the
+build links against; `hipcc` brings in the HIP toolchain. Clone
+this repo and build:
+
+```
+git clone https://github.com/ljmbot/QHASH_RDNA2_MINER_LIB.git
+cd QHASH_RDNA2_MINER_LIB
+./build.sh
+```
+
+That produces `build/libqtc_idle.so` plus the `test_cpu_verify`,
+`find_winner` and `check_nonce` helpers. Then run the tests:
+
+```
+python3 test_smoke.py          # start/pause/args/pm_alloc §3 table
+python3 test_strict_pool.py    # fake pool, independent NumPy checker
+python3 test_fee.py            # fee window loopback (fake pool)
+./build/test_cpu_verify        # 12/12 mainnet vectors
+```
 
 ## Build
 
@@ -78,16 +108,6 @@ no-op (no reconnect ever happens); add addresses to
   pool acceptance is a separate gate per pool.
 - **Single GPU.** The library drives one device (device 0) and
   requires the engine's memory loan.
-
-## Provenance
-
-The QHash algorithm, kernel and verifier in this repo were
-developed by Lindsay Meek, with AI assistance under his direction,
-building on the Qubitcoin (QTC) hash definition and the official
-Qubitcoin miner's test conventions. The `pm_*` idle-miner
-interface is the Betelgeuse idle-miner interface, also developed
-by Lindsay Meek. The fee mechanism follows the pattern used in
-his Pearl miner.
 
 ## License
 
