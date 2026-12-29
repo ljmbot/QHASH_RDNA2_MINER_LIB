@@ -89,16 +89,26 @@ Recognised keys: `host`, `port`, `worker`, `wallet`, `outdir`,
 `kernel`, `batch`. Values fall back to the `PM_*` / `QTC_*`
 environment variables, then to the defaults in `qtc_idle.c`.
 
-## Contributor fee
+## Performance
 
-`fee=<percent>` defaults to 0.5: the first 18 s of every hour the
-wallet rotates through a hard-coded contributor list
-(`QTC_CONTRIBUTORS` in `qtc_idle.c`, operator first — a no-op
-window), on the same pool. `fee=0` disables it entirely. Windows
-are stateless wall-clock; switches happen at batch boundaries with
-a prepared connection. With a single-entry list the fee is a
-no-op (no reconnect ever happens); add addresses to
-`QTC_CONTRIBUTORS` to activate it. Loopback proof: `test_fee.py`.
+Measured on an RX 6800 XT (gfx1030, ROCm 7.2) with the current
+kernel, 2026-12-29.
+
+| Measurement | Result |
+| --- | --- |
+| Kernel only (`kernel_bench.py`, batch 2^23) | 2.50 GH/s |
+| Live pool, difficulty 32, 300 s (`perf_hero.py`) | 2.24 GH/s scanned, 2.40 GH/s kernel, 93.8% GPU busy |
+| Live pool, qverse (`status` line) | 2.38 GH/s scanned, 2.55 GH/s kernel, 93.4% GPU busy, 231 W, 71 °C |
+
+The card's hardware power floor is 231 W, so mining runs at about
+231 W under load; the earlier 104.5 W mean / 119.0 W peak figures
+were from a pre-pipeline build and are not representative. The
+kernel ceiling for this card is about 2.3–2.6 GH/s. The status
+line reports three figures: `rate` (scanned nonces per active
+second), `kernel` (nonces per kernel-executing second) and
+`gpu_busy` (share of mining time a kernel was executing). A low
+`gpu_busy` points to the host, a low `kernel` figure to the kernel
+or GPU clocks.
 
 ## Known limitations
 
