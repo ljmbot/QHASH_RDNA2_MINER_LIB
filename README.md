@@ -92,7 +92,8 @@ environment variables, then to the defaults in `qtc_idle.c`.
 ## Performance
 
 Measured on an RX 6800 XT (gfx1030, ROCm 7.2) with the current
-kernel, 2026-12-29.
+kernel, 2026-12-29. Power throttled to the card's minimum and no
+clock or voltage tweaks.
 
 | Measurement | Result |
 | --- | --- |
