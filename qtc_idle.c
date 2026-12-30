@@ -41,6 +41,7 @@
 #include <unistd.h>
 #include <netinet/in.h>
 #include <zlib.h>
+#include "diag_util.h"
 
 #include <errno.h>
 #include <CL/cl.h>
@@ -150,6 +151,7 @@ typedef struct {
     uint32_t ntime;
     unsigned char header[80];
     unsigned char target_be[32];
+    unsigned char final_hash[32]; /* CPU-verify result; diag mode only */
 } VerifiedItem;
 #define QTC_VER_Q_CAP 4096
 static VerifiedItem ver_q[QTC_VER_Q_CAP];
@@ -217,6 +219,18 @@ static char g_args[1024];
 static char g_cfg_host[256], g_cfg_port[32], g_cfg_worker[128],
             g_cfg_outdir[512], g_cfg_fee[32], g_cfg_seedbase[32],
             g_cfg_wallet[256];
+/* Diagnostic mode (opt-in, default off): record every share outcome
+ * (accepted / rejected / send_failed) to a JSONL file so rejections
+ * can be re-checked offline. Controlled by diag=<0|1> or
+ * PM_DIAG / QTC_DIAG; diag_file= / PM_DIAG_FILE / QTC_DIAG_FILE set
+ * the path (default: <outdir>/rejects.jsonl, or ./rejects.jsonl).
+ * Rejects are always also printed to stderr as SHARE REJECTED detail.
+ * Diagnostic output never gates mining. */
+static int g_diag = 0;
+static char g_cfg_diag_file[512];
+static int g_diag_file_set = 0;
+static int g_diag_file_bad = 0;
+
 static char g_cfg_kernel[512]; /* optional: override embedded kernel path */
 static int g_cfg_log_level = -1;
 static int g_cfg_status_secs = -1;
@@ -294,6 +308,17 @@ static int parse_pm_args(const char *args) {
             g_cfg_status_secs = (int)v;
         } else if (!strcmp(tok, "kernel")) {
             if (cfg_put(g_cfg_kernel, sizeof g_cfg_kernel, eq)) return -1;
+        } else if (!strcmp(tok, "diag")) {
+            if (!strcmp(eq, "1") || !strcmp(eq, "on") || !strcmp(eq, "yes") ||
+                !strcmp(eq, "true")) {
+                g_diag = 1;
+            } else if (!strcmp(eq, "0") || !strcmp(eq, "off") || !strcmp(eq, "no") ||
+                       !strcmp(eq, "false")) {
+                g_diag = 0;
+            } else return -1;
+        } else if (!strcmp(tok, "diag_file")) {
+            if (cfg_put(g_cfg_diag_file, sizeof g_cfg_diag_file, eq)) return -1;
+            g_diag_file_set = 1;
         } else if (!strcmp(tok, "batch")) {
             if (!eq[0] || !isdigit((unsigned char)eq[strlen(eq) - 1])) return -1;
             long v = atol(eq);
@@ -306,7 +331,8 @@ static int parse_pm_args(const char *args) {
 }
 
 static const char *cfg_or_env(const char *field, const char *env_name, const char *def) {
-    return *field ? field : env(env_name, def);
+    if (field && *field) return field;
+    return env(env_name, def);
 }
 
 /* ------------------------------------------------------------------ */
@@ -906,8 +932,15 @@ static int pool_handle_line(qtc_pool_t *p, const char *line) {
     if (strstr(line, "\"mining.set_difficulty\"")) {
         double d;
         if (json_array_num(line, 0, &d) == 0) {
+            if (d != p->difficulty) LOG_STATUS("pool difficulty %g\n", d);
             p->difficulty = d;
-            LOG_DEBUG("difficulty %g (from next job)\n", d);
+            /* A harder target applies at once: some pools reject shares
+             * below it before they send a new job. An easier one waits
+             * for the next job, so no share is sent below what the pool
+             * wants. (memcmp on MSB-first targets: smaller = harder.) */
+            unsigned char tgt[32];
+            difficulty_to_target(d, tgt);
+            if (p->have_job && memcmp(tgt, p->target_be, 32) < 0) set_target(p, tgt);
         }
         return 0;
     }
@@ -1024,11 +1057,133 @@ static int pool_handle_line(qtc_pool_t *p, const char *line) {
  * full network round trip per share. */
 #define QTC_SUBMIT_SLOTS 1024
 static int g_submit_id[QTC_SUBMIT_SLOTS];
-static uint64_t g_accepted = 0, g_rejected = 0, g_pending = 0;
+static uint64_t g_accepted = 0, g_rejected = 0, g_pending = 0, g_dropped = 0;
+
+/* Diagnostic share records, keyed by stratum id (same slot layout as
+ * g_submit_id). Only populated in diag mode; pool_line() consumes a
+ * record when the reply arrives and discards it after the write.
+ * g_diag_mu serializes diag file appends against the worker thread. */
+static double mono_secs(void); /* defined with the rolling pipeline */
+#define QTC_DIAG_SLOTS 1024
+static DiagShare g_diag_shares[QTC_DIAG_SLOTS];
+static int g_diag_used[QTC_DIAG_SLOTS];
+static pthread_mutex_t g_diag_mu = PTHREAD_MUTEX_INITIALIZER;
+static FILE *g_diag_fp = NULL;
+static char g_diag_path[1024];
+static double g_diag_last_ts = 0.0; /* monotonic time of last diag flush */
+
+static void diag_share_store(int id, const DiagShare *s) {
+    if (!g_diag || id <= 0) return;
+    DiagShare *slot = &g_diag_shares[id % QTC_DIAG_SLOTS];
+    *slot = *s;
+    g_diag_used[id % QTC_DIAG_SLOTS] = 1;
+}
+
+static DiagShare *diag_share_take(int id) {
+    if (!g_diag || id <= 0) return NULL;
+    int slot = id % QTC_DIAG_SLOTS;
+    if (!g_diag_used[slot]) return NULL;
+    g_diag_used[slot] = 0;
+    return &g_diag_shares[slot];
+}
+
+static void diag_resolve_path(void) {
+    if (g_diag_file_bad) return;
+    if (g_diag_file_set && g_cfg_diag_file[0]) {
+        snprintf(g_diag_path, sizeof g_diag_path, "%s", g_cfg_diag_file);
+    } else {
+        const char *env_path = cfg_or_env("", "PM_DIAG_FILE", "");
+        const char *env_path2 = env("QTC_DIAG_FILE", "");
+        if (*env_path) {
+            snprintf(g_diag_path, sizeof g_diag_path, "%s", env_path);
+        } else if (*env_path2) {
+            snprintf(g_diag_path, sizeof g_diag_path, "%s", env_path2);
+        } else if (g_cfg_outdir[0]) {
+            snprintf(g_diag_path, sizeof g_diag_path, "%s/rejects.jsonl", g_cfg_outdir);
+        } else {
+            snprintf(g_diag_path, sizeof g_diag_path, "%s", "rejects.jsonl");
+        }
+    }
+    if (!g_diag) return;
+    if (!g_diag_fp) {
+        g_diag_fp = fopen(g_diag_path, "a");
+        if (!g_diag_fp) {
+            LOG_FATAL("diag: cannot open %s (%s); diagnostic mode disabled\n",
+                      g_diag_path, strerror(errno));
+            g_diag_file_bad = 1;
+            g_diag = 0;
+            return;
+        }
+        /* Header line so a fresh file is self-describing. */
+        fprintf(g_diag_fp, "{\"v\":1,\"type\":\"diag_header\",\"path\":");
+        char esc[1200];
+        diag_json_escape(esc, sizeof esc, g_diag_path);
+        fprintf(g_diag_fp, "\"%s\",\"pid\":%ld}\n", esc, (long)getpid());
+        fflush(g_diag_fp);
+    }
+    g_diag_last_ts = mono_secs();
+}
+
+/* Append one JSONL record. Caller holds g_diag_mu. Never blocks
+ * mining: write failures are reported once and diag is disabled. */
+static void diag_append_locked(const DiagShare *s, const char *outcome,
+                               const char *current_job_id, uint32_t current_job_seq,
+                               double current_difficulty, const char *pool_reply,
+                               const char *error, long latency_ms) {
+    if (!g_diag || g_diag_file_bad) return;
+    if (!g_diag_fp) diag_resolve_path();
+    if (!g_diag_fp) return;
+    char buf[16384];
+    int n = diag_format_record(s, outcome, current_job_id, current_job_seq,
+                               current_difficulty, pool_reply, error, latency_ms,
+                               buf, sizeof buf);
+    if (n < 0) {
+        LOG_FATAL("diag: record overflow for id %d; diagnostic mode disabled\n", s->id);
+        fclose(g_diag_fp);
+        g_diag_fp = NULL;
+        g_diag_file_bad = 1;
+        g_diag = 0;
+        return;
+    }
+    if (fprintf(g_diag_fp, "%s\n", buf) < 0 || fflush(g_diag_fp) != 0) {
+        LOG_FATAL("diag: write to %s failed (%s); diagnostic mode disabled\n",
+                  g_diag_path, strerror(errno));
+        fclose(g_diag_fp);
+        g_diag_fp = NULL;
+        g_diag_file_bad = 1;
+        g_diag = 0;
+    }
+    g_diag_last_ts = mono_secs();
+}
+
+static void diag_record(const DiagShare *s, const char *outcome,
+                        const char *current_job_id, uint32_t current_job_seq,
+                        double current_difficulty, const char *pool_reply,
+                        const char *error, long latency_ms) {
+    if (!g_diag) return;
+    pthread_mutex_lock(&g_diag_mu);
+    diag_append_locked(s, outcome, current_job_id, current_job_seq,
+                       current_difficulty, pool_reply, error, latency_ms);
+    pthread_mutex_unlock(&g_diag_mu);
+}
 
 static void submit_reset(void) { /* replies cannot cross connections */
     memset(g_submit_id, 0, sizeof g_submit_id);
     g_pending = 0;
+    if (g_diag) {
+        pthread_mutex_lock(&g_diag_mu);
+        /* Drain any records still outstanding: their replies will
+         * never arrive on the new connection. */
+        for (int i = 0; i < QTC_DIAG_SLOTS; i++) {
+            if (g_diag_used[i]) {
+                DiagShare s = g_diag_shares[i];
+                diag_append_locked(&s, "connection_reset", NULL, 0, 0.0,
+                                   NULL, "connection reset before reply", -1);
+            }
+        }
+        memset(g_diag_used, 0, sizeof g_diag_used);
+        pthread_mutex_unlock(&g_diag_mu);
+    }
 }
 
 /* Submit a verified candidate using its snapshot header (captured at
@@ -1042,10 +1197,50 @@ static int pool_submit_snap(qtc_pool_t *p, const VerifiedItem *v) {
     if (pool_send_json(p, "{\"id\":%d,\"method\":\"mining.submit\",\"params\":[\"%s.%s\",\"%s\",\"%s\",\"%s\",\"%08x\"]}",
                        id, p->wallet, p->worker, v->job_id, v->extranonce2, ntime_hex, v->nonce) != 0) {
         LOG_DEBUG("submit send failed job=%s nonce=%08x\n", v->job_id, v->nonce);
+        if (g_diag) {
+            DiagShare s;
+            memset(&s, 0, sizeof s);
+            s.id = id;
+            s.submit_mono = mono_secs();
+            s.submit_ts = (long)time(NULL);
+            snprintf(s.worker, sizeof s.worker, "%s", p->worker);
+            snprintf(s.job_id, sizeof s.job_id, "%s", v->job_id);
+            snprintf(s.extranonce1, sizeof s.extranonce1, "%s", p->extranonce1);
+            snprintf(s.extranonce2, sizeof s.extranonce2, "%s", v->extranonce2);
+            snprintf(s.ntime_hex, sizeof s.ntime_hex, "%s", ntime_hex);
+            s.nonce = v->nonce;
+            memcpy(s.header, v->header, 80);
+            diag_patch_nonce(s.header, v->nonce);
+            memcpy(s.target_be, v->target_be, 32);
+            memcpy(s.final_hash, v->final_hash, 32);
+            s.difficulty = p->difficulty;
+            diag_record(&s, "send_failed", p->have_job ? p->job_id : NULL,
+                        p->job_seq, p->difficulty, NULL,
+                        "pool_send_json failed", -1);
+        }
         return -1;
     }
     if (g_submit_id[id % QTC_SUBMIT_SLOTS] == 0) g_pending++;
     g_submit_id[id % QTC_SUBMIT_SLOTS] = id;
+    if (g_diag) {
+        DiagShare s;
+        memset(&s, 0, sizeof s);
+        s.id = id;
+        s.submit_mono = mono_secs();
+        s.submit_ts = (long)time(NULL);
+        snprintf(s.worker, sizeof s.worker, "%s", p->worker);
+        snprintf(s.job_id, sizeof s.job_id, "%s", v->job_id);
+        snprintf(s.extranonce1, sizeof s.extranonce1, "%s", p->extranonce1);
+        snprintf(s.extranonce2, sizeof s.extranonce2, "%s", v->extranonce2);
+        snprintf(s.ntime_hex, sizeof s.ntime_hex, "%s", ntime_hex);
+        s.nonce = v->nonce;
+        memcpy(s.header, v->header, 80);
+        diag_patch_nonce(s.header, v->nonce);
+        memcpy(s.target_be, v->target_be, 32);
+        memcpy(s.final_hash, v->final_hash, 32);
+        s.difficulty = p->difficulty;
+        diag_share_store(id, &s);
+    }
     return 0;
 }
 
@@ -1059,10 +1254,11 @@ static void pool_line(qtc_pool_t *p, const char *line) {
     if (id <= 0 || g_submit_id[id % QTC_SUBMIT_SLOTS] != id) return;
     g_submit_id[id % QTC_SUBMIT_SLOTS] = 0;
     g_pending--;
-    if (json_result_true(line)) {
+    int accepted = json_result_true(line);
+    if (accepted) {
         g_accepted++;
         /* Per-share announcement (Pearl miner.c parity): visible at
-         * log_level=status, unlike the reject-only LOG_DEBUG below. */
+         * log_level=status, unlike the reject-only detail below. */
         LOG_STATUS("SHARE ACCEPTED (%llu)\n",
                    (unsigned long long)g_accepted);
     } else {
@@ -1070,6 +1266,41 @@ static void pool_line(qtc_pool_t *p, const char *line) {
         LOG_STATUS("SHARE REJECTED (%llu)\n",
                    (unsigned long long)g_rejected);
         LOG_DEBUG("submit rejected: %s\n", line);
+        /* Full detail for forensic offline analysis. Always printed
+         * (not gated by log_level) so a status-level run still keeps
+         * the evidence; the JSONL record, when diag is on, carries
+         * the same fields plus the verified hash and header. */
+        char reason[256];
+        int have_reason = diag_extract_error(line, reason, sizeof reason);
+        if (g_diag) {
+            DiagShare *s = diag_share_take(id);
+            if (s) {
+                long latency_ms = (long)((mono_secs() - s->submit_mono) * 1000.0);
+                diag_record(s, "rejected", p->have_job ? p->job_id : NULL,
+                            p->job_seq, p->difficulty, line,
+                            have_reason ? reason : NULL, latency_ms);
+                char hexbuf[256];
+                diag_hex_encode(s->final_hash, 32, hexbuf);
+                LOG_STATUS("SHARE REJECTED detail: id=%d job=%s extranonce2=%s "
+                           "ntime=%s nonce=%08x hash=%s meets_target=%s "
+                           "current_job=%s error=%s\n",
+                           id, s->job_id, s->extranonce2, s->ntime_hex, s->nonce,
+                           hexbuf,
+                           diag_hash_meets_target(s->final_hash, s->target_be) ? "yes" : "no",
+                           p->have_job ? p->job_id : "-",
+                           have_reason ? reason : "(none)");
+            }
+        } else if (have_reason) {
+            LOG_STATUS("SHARE REJECTED detail: id=%d error=%s\n", id, reason);
+        }
+    }
+    if (g_diag && accepted) {
+        DiagShare *s = diag_share_take(id);
+        if (s) {
+            long latency_ms = (long)((mono_secs() - s->submit_mono) * 1000.0);
+            diag_record(s, "accepted", p->have_job ? p->job_id : NULL,
+                        p->job_seq, p->difficulty, line, NULL, latency_ms);
+        }
     }
 }
 
@@ -1105,6 +1336,7 @@ static void *verify_thread(void *arg) {
         snprintf(v.extranonce2, sizeof v.extranonce2, "%s", it.extranonce2);
         memcpy(v.header, it.header, 80);
         memcpy(v.target_be, it.target_be, 32);
+        memcpy(v.final_hash, final_hash, 32); /* needed by the drop check; diag reuses it */
         ver_enqueue(&v);
     }
     return NULL;
@@ -1496,6 +1728,18 @@ static void *worker(void *unused) {
         const char *ss = env("PM_STATUS_SECS", env("QTC_STATUS_SECS", ""));
         if (*ss) g_status_secs = atoi(ss);
     }
+    /* Diagnostic mode: diag= in args wins; otherwise PM_DIAG/QTC_DIAG. */
+    if (!g_diag) {
+        const char *dv = env("PM_DIAG", env("QTC_DIAG", ""));
+        if (!strcmp(dv, "1") || !strcmp(dv, "on") || !strcmp(dv, "yes") ||
+            !strcmp(dv, "true")) {
+            g_diag = 1;
+        }
+    }
+    if (g_diag) {
+        diag_resolve_path();
+        LOG_STATUS("diagnostic mode ON: share records -> %s\n", g_diag_path);
+    }
 
     /* Contributor fee: default 0.5% when the args omit fee=;
      * fee=0 disables. Stateless wall-clock windows:
@@ -1636,6 +1880,9 @@ static void *worker(void *unused) {
             ver_q_len--;
             pthread_cond_signal(&ver_cv);
             pthread_mutex_unlock(&ver_mu);
+            /* The target may have tightened since this batch was launched.
+             * final_hash is populated unconditionally (diag reuses it). */
+            if (!diag_hash_meets_target(v.final_hash, pool.target_be)) { g_dropped++; continue; }
             if (pool_submit_snap(&pool, &v) != 0) g_rejected++;
         }
         /* Never hash without a job: an unparsed or late mining.notify
@@ -1676,10 +1923,11 @@ static void *worker(void *unused) {
             double m = mono_secs();
             double active = pp.win_active + (pp.span_start >= 0 ? m - pp.span_start : 0);
             double busy_s = 1e-9 * (double)pp.win_busy_ns;
-            LOG_STATUS("status: scanned=%llu accepted=%llu rejected=%llu pending=%llu job=%s "
+            LOG_STATUS("status: scanned=%llu accepted=%llu rejected=%llu pending=%llu dropped=%llu job=%s "
                        "rate=%.3f GH/s kernel=%.3f GH/s gpu_busy=%.1f%%\n",
                        (unsigned long long)pp.scanned, (unsigned long long)g_accepted,
-                       (unsigned long long)g_rejected, (unsigned long long)g_pending, pool.job_id,
+                       (unsigned long long)g_rejected, (unsigned long long)g_pending,
+                       (unsigned long long)g_dropped, pool.job_id,
                        active > 0 ? (double)pp.win_nonces / active / 1e9 : 0.0,
                        busy_s > 0 ? (double)pp.win_nonces / busy_s / 1e9 : 0.0,
                        active > 0 ? 100.0 * busy_s / active : 0.0);
@@ -1714,8 +1962,10 @@ int pm_start_ex(const uint64_t big[4], uint64_t small, uint64_t small_bytes, con
         }
         if (!started) {
             g_cfg_host[0] = g_cfg_port[0] = g_cfg_worker[0] = g_cfg_outdir[0] =
-                g_cfg_fee[0] = g_cfg_seedbase[0] = g_cfg_wallet[0] = g_cfg_kernel[0] = 0;
+                g_cfg_fee[0] = g_cfg_seedbase[0] = g_cfg_wallet[0] = g_cfg_kernel[0] =
+                g_cfg_diag_file[0] = 0;
             g_cfg_log_level = -1; g_cfg_status_secs = -1; g_cfg_batch = -1;
+            g_diag = 0; g_diag_file_set = 0; g_diag_file_bad = 0;
             g_small_used = 0; g_nbig = 0;
             if (parse_pm_args(args) != 0) {
                 rc = -1; /* bad args: start nothing */

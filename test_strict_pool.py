@@ -60,9 +60,12 @@ def build_header(en2, ntime_hex, nonce_hex):
     return rev(VERSION) + prev + root + rev(ntime_hex) + rev(NBITS) + rev(nonce_hex)
 
 results, seen = [], set()
+RAISE = 0.0                            # --raise-mid-job factor
+raised_at = None
 SWITCH_AFTER = 5                       # then send a new job and a new difficulty
 jobs = {"job1": (NTIME, DIFF)}
 def serve(conn):
+    global raised_at
     send = lambda o: conn.sendall((json.dumps(o) + "\n").encode())
     try:
         for line in conn.makefile("r"):
@@ -82,11 +85,17 @@ def serve(conn):
                 elif (en2, ntime, nonce) in seen: why = "duplicate"
                 else:
                     h = qhash(build_header(bytes.fromhex(en2), ntime, nonce))
+                    if raised_at and time.time() - raised_at > 2:   # 2 s grace for shares in transit
+                        job_diff = DIFF * RAISE
                     if int.from_bytes(h, "little") > int(2.0 ** 224 / job_diff): why = "low difficulty share"
                 seen.add((en2, ntime, nonce))
                 results.append((why, en2, job))
                 send({"id": m["id"], "result": why is None, "error": why})
-                if len(results) == SWITCH_AFTER and "job2" not in jobs:
+                if RAISE:
+                    if len(results) >= SWITCH_AFTER and not raised_at:   # no new job follows
+                        raised_at = time.time()
+                        send({"id": None, "method": "mining.set_difficulty", "params": [DIFF * RAISE]})
+                elif len(results) == SWITCH_AFTER and "job2" not in jobs:
                     ntime2 = "%08x" % (int(NTIME, 16) + 30)
                     jobs["job2"] = (ntime2, DIFF * 2)
                     send({"id": None, "method": "mining.set_difficulty", "params": [DIFF * 2]})
@@ -100,8 +109,11 @@ if __name__ == "__main__":
     ap.add_argument("lib"); ap.add_argument("--seconds", type=float, default=60)
     ap.add_argument("--batch", type=int, default=4096); ap.add_argument("--want", type=int, default=20)
     ap.add_argument("--diff", type=float, default=DIFF)
+    ap.add_argument("--raise-mid-job", type=float, default=0.0,
+                    help="raise difficulty by this factor without sending a new job")
     a = ap.parse_args()
     DIFF = a.diff
+    RAISE = a.raise_mid_job
     jobs["job1"] = (NTIME, DIFF)
     s = socket.create_server(("127.0.0.1", 0))
     def accept():

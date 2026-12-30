@@ -25,6 +25,7 @@ hipcc -O2 -shared -fPIC -I. -I/opt/rocm/include \
 gcc -O2 -Wall -Wextra -o build/test_cpu_verify test_cpu_verify.c qhash_cpu_verify.c -lm
 gcc -O2 -Wall -Wextra -o build/find_winner find_winner.c qhash_cpu_verify.c -lm
 gcc -O2 -Wall -Wextra -o build/check_nonce check_nonce.c qhash_cpu_verify.c -lm
+gcc -O2 -Wall -Wextra -o build/test_diag test_diag.c -lm
 
 echo "Built: $(pwd)/build/libqtc_idle.so"
 nm -D build/libqtc_idle.so | grep -E ' T (pm_start|pm_pause|pm_start_ex|pm_gpu_enter|pm_gpu_leave|pm_wait_resume|pm_exit|pm_want_pause|pm_alloc|pm_gpu_reenter)'

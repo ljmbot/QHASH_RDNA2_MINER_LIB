@@ -55,7 +55,9 @@ That produces `build/libqtc_idle.so` plus the `test_cpu_verify`,
 python3 test_smoke.py          # start/pause/args/pm_alloc §3 table
 python3 test_strict_pool.py    # fake pool, independent NumPy checker
 python3 test_fee.py            # fee window loopback (fake pool)
+python3 test_diag_pool.py      # diagnostic-mode records (fake pool, forced rejects)
 ./build/test_cpu_verify        # 12/12 mainnet vectors
+./build/test_diag              # diag record format / error extraction
 ```
 
 ## Build
@@ -75,18 +77,48 @@ zlib.
 ./build.sh
 python3 test_smoke.py          # start/pause/args/pm_alloc §3 table
 python3 test_strict_pool.py    # fake pool, independent NumPy checker
+python3 test_strict_pool.py build/libqtc_idle.so --raise-mid-job 4  # mid-job difficulty raise
 python3 test_fee.py            # fee window loopback (fake pool)
+python3 test_diag_pool.py      # diagnostic-mode records (fake pool, forced rejects)
 ./build/test_cpu_verify        # 12/12 mainnet vectors
+./build/test_diag              # diag record format / error extraction
 ```
 
 Verified on an RX 6800 XT (gfx1030).
 
+## Diagnostic mode
+
+`diag=1` (or `PM_DIAG`/`QTC_DIAG`) records every share outcome as one
+JSONL line: job, extranonce1/2, ntime, nonce, the 80-byte header with
+the nonce patched in, the target, the FP64-verified final hash,
+`meets_target`, the pool's raw reply and the extracted error string,
+plus the job/difficulty current when the reply arrived. Default
+file: `<outdir>/rejects.jsonl`, or `./rejects.jsonl`; override with
+`diag_file=`. Rejected shares also print a one-line
+`SHARE REJECTED detail:` to stderr at any log level. Diagnostic
+output never gates mining; a failed open/write disables it with a
+single `LOG_FATAL`.
+
+Forensic offline analysis:
+
+```sh
+python3 analyze_rejects.py rejects.jsonl --want-rejects
+python3 analyze_rejects.py rejects.jsonl --verbose --csv rejects.csv
+```
+
+The analyzer re-checks each record with an independent NumPy QHash
+implementation (no shared code with the library), reports
+hash/target verdicts and the pool's error-reason histogram, and exits
+non-zero if any rejected record fails the re-check. The miner itself
+is covered by `python3 test_diag_pool.py build/libqtc_idle.so`
+(fake pool that forces rejections) and `./build/test_diag`.
+
 ## Configuration
 
 `pm_start_ex` takes a whitespace-separated `key=value` string.
-Recognised keys: `host`, `port`, `worker`, `wallet`, `outdir`,
-`fee`, `seedbase`, `log_level`, `quiet`, `status`, `status_secs`,
-`kernel`, `batch`. Values fall back to the `PM_*` / `QTC_*`
+Recognised keys: `host`, `port`, `worker`, `wallet`, `outdir`, `fee`,
+`seedbase`, `log_level`, `quiet`, `status`, `status_secs`, `kernel`,
+`batch`, `diag`, `diag_file`. Values fall back to the `PM_*` / `QTC_*`
 environment variables, then to the defaults in `qtc_idle.c`.
 
 ## Performance
@@ -113,6 +145,12 @@ or GPU clocks.
 
 ## Known limitations
 
+- **Difficulty raises apply immediately; lowers wait for the next
+  job.** A harder `mining.set_difficulty` tightens the target at
+  once and queued verified candidates that no longer meet it are
+  dropped (counted as `dropped=` in the status line). An easier
+  one only takes effect on the next job. This matches the observed
+  qverse behaviour (see the `pool difficulty` log line).
 - **No TLS.** `stratum+ssl` endpoints are unreachable.
 - **Pool dialect is best-effort.** This client follows the Yiimp
   shape (`mining.notify` with named or positional params). Live
