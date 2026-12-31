@@ -118,8 +118,30 @@ is covered by `python3 test_diag_pool.py build/libqtc_idle.so`
 `pm_start_ex` takes a whitespace-separated `key=value` string.
 Recognised keys: `host`, `port`, `worker`, `wallet`, `outdir`, `fee`,
 `seedbase`, `log_level`, `quiet`, `status`, `status_secs`, `kernel`,
-`batch`, `diag`, `diag_file`. Values fall back to the `PM_*` / `QTC_*`
+`batch`, `diag`, `diag_file`, `protocol`, `algo`. Values fall back to the `PM_*` / `QTC_*`
 environment variables, then to the defaults in `qtc_idle.c`.
+
+## Contributor fee
+
+`fee=<percent>` defaults to 0.5: the first `fee * 36` seconds of
+every hour the worker mines for the contributor list
+(`QTC_CONTRIBUTORS` in `qtc_idle.c`, operator first), then returns
+to production. `fee=0` disables it entirely.
+
+- Production on a Yiimp QTC pool: fee windows stay on the same pool
+  and rotate the wallet (`test_fee.py`).
+- Production on Unmineable (Quantus): fee windows switch protocol
+  and mine QTC on a fixed Yiimp pool (`QTC_FEE_HOST` /
+  `QTC_FEE_PORT` in `qtc_idle.c`, `qtc-sg.lproute.com:8610`, worker
+  = the production worker; the env names are test-only overrides,
+  not arguments). The Yiimp GPU context is built once and cached;
+  a fee-pool connect failure skips the window and production
+  continues (`test_fee_unmineable.py`).
+
+Windows are stateless wall-clock; switches happen at batch
+boundaries with the GPU drained. With a single-entry contributor
+list on Yiimp production the fee is a no-op; on Unmineable
+production every window is a real QTC switch.
 
 ## Performance
 

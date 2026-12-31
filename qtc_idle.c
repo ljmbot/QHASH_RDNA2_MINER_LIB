@@ -383,6 +383,15 @@ static const char *QTC_CONTRIBUTORS[] = {
 };
 #define QTC_NCONTRIB ((int)(sizeof(QTC_CONTRIBUTORS) / sizeof(QTC_CONTRIBUTORS[0])))
 
+/* Fee venue: fixed, not an argument. When production is Unmineable,
+ * fee windows mine QTC on this Yiimp pool (the QTC hash, not
+ * Quantus); when production is Yiimp, fee windows stay on the
+ * production pool. QTC_FEE_HOST / QTC_FEE_PORT are test-only
+ * overrides (loopback tests point them at fake pools), like
+ * QTC_FEE_NOW; production never sets them. */
+static const char *QTC_FEE_HOST = "qtc-sg.lproute.com";
+static const char *QTC_FEE_PORT = "8610";
+
 /* Effective contributor count: 2 when the test-only second
  * entry is enabled via QTC_FEE_TEST_CONTRIB=1, else 1 (operator
  * only — every fee window is a no-op). Production never sets
@@ -1660,10 +1669,11 @@ static void gpu_zero_out(qtc_gpu_t *g, int buf) {
  * PoW is Poseidon2 over mining_hash[32] || nonce[64] (qhash_poseidon.cl);
  * nonce = nonce_high[32] (pool extranonce || 8-byte salt, zero-padded)
  * || nonce_low[32] with the counter in its last 8 bytes. This path is
- * selected by protocol=unmineable or a host containing "unmineable";
- * the Yiimp worker is untouched. Contributor fee rotation is
- * Yiimp-only (its wallets are not Unmineable logins) and is disabled
- * here. */
+ * selected by protocol=unmineable or a host containing "unmineable".
+ * When fee>0 the worker rotates to the fixed QTC Yiimp fee pool
+ * (QTC_FEE_HOST/QTC_FEE_PORT, qtc-sg.lproute.com:8610) as a
+ * QTC_CONTRIBUTORS wallet for the first fee_seconds of every hour;
+ * see run_qtc_fee_session(). The Yiimp worker is untouched. */
 typedef struct {
     int fd;
     char host[256], worker[128], wallet[256], agent[64], algo[32];
@@ -1687,6 +1697,13 @@ typedef struct {
 } um_pool_t;
 
 int um_port_value = 3333; /* set by worker_unmineable from cfg/env */
+
+/* Bounded QTC/Yiimp fee session (defined after the Yiimp pipeline):
+ * mines the fee pool as QTC_CONTRIBUTORS[idx] until `deadline`
+ * (wall clock). Returns 0 when the window elapsed, 1 when the fee
+ * pool could not be connected (retry_at is set, production
+ * continues). Handles pm_want_pause internally. */
+static int run_qtc_fee_session(time_t deadline, int idx, time_t *retry_at);
 
 static int um_connect(um_pool_t *p) {
     struct addrinfo hints = {0}, *res = NULL;
@@ -2119,8 +2136,22 @@ static void *worker_unmineable(void *unused) {
         const char *ss = env("PM_STATUS_SECS", env("QTC_STATUS_SECS", ""));
         if (*ss) g_status_secs = atoi(ss);
     }
-    LOG_STATUS("protocol=unmineable host=%s port=%d algo=%s (fee rotation disabled on this protocol)\n",
-               pool.host, um_port_value, pool.algo);
+    /* Cross-protocol fee: during the first fee_seconds of every hour
+     * mine QTC on the Yiimp fee pool instead of Quantus here. */
+    FeeState fee; memset(&fee, 0, sizeof fee);
+    {
+        const char *fv = g_cfg_fee[0] ? g_cfg_fee : env("QTC_FEE", "0.5");
+        fee.percent = atof(fv);
+        fee.enabled = fee.percent > 0.0;
+        fee.fee_seconds = fee.enabled ? (int)(fee.percent * 36.0 + 0.5) : 0;
+        fee.cur_idx = -1; fee.pending_idx = -1;
+        LOG_STATUS("protocol=unmineable host=%s port=%d algo=%s fee %s: %.4g%% -> %d s/hr windows, K=%d, fee pool %s:%s (QTC/Yiimp)\n",
+                   pool.host, um_port_value, pool.algo,
+                   fee.enabled ? "ON" : "OFF", fee.percent, fee.fee_seconds,
+                   fee_ncontrib(),
+                   env("QTC_FEE_HOST", QTC_FEE_HOST),
+                   env("QTC_FEE_PORT", QTC_FEE_PORT));
+    }
 
     while (!pm_gpu_enter()) pm_wait_resume();
     if (hipSetDevice(0) != hipSuccess) {
@@ -2151,6 +2182,18 @@ static void *worker_unmineable(void *unused) {
             clFinish(gpu.queue);
             pm_gpu_leave();
             pm_wait_resume();
+            continue;
+        }
+        /* Fee window: switch to the QTC Yiimp fee pool for the rest
+         * of the window. The burst owns the GPU until the deadline
+         * (or a connect failure, which retries after 15 s); falling
+         * through resumes production, reconnecting if the Unmineable
+         * socket went stale while the fee pool was used. */
+        if (fee.enabled && fee_window_active(fee_now(), fee.fee_seconds) &&
+            time(NULL) >= fee.retry_at) {
+            time_t now_fee = fee_now();
+            run_qtc_fee_session((now_fee / 3600 + 1) * 3600,
+                                fee_window_contrib(now_fee), &fee.retry_at);
             continue;
         }
         if (pool.fd < 0) {
@@ -2561,6 +2604,164 @@ static void *worker(void *unused) {
             if (pp.span_start >= 0) pp.span_start = m;
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Cross-protocol fee session (Unmineable production -> QTC/Yiimp)    */
+/* ------------------------------------------------------------------ */
+/* Mines the QTC Yiimp fee pool as QTC_CONTRIBUTORS[idx] until
+ * `deadline` (next hour boundary), then returns so the caller can
+ * resume the Unmineable session. The Yiimp GPU context and the
+ * FP64 verify threads are built once and cached across windows;
+ * only the pool connection and job state are per-burst. A fee-pool
+ * connect failure returns 1 with *retry_at set (production
+ * continues); the fee is never forced at the cost of a live
+ * session. Handles pm_want_pause internally. */
+static int run_qtc_fee_session(time_t deadline, int idx, time_t *retry_at) {
+    static qtc_gpu_t fee_gpu;
+    static int fee_gpu_ready = 0, fee_verify_started = 0;
+    if (!fee_gpu_ready) {
+        if (gpu_init(&fee_gpu) != 0) {
+            LOG_STATUS("fee: QTC kernel init failed; staying on unmineable\n");
+            *retry_at = time(NULL) + 15;
+            return 1;
+        }
+        gpu_set_out(&fee_gpu);
+        fee_gpu_ready = 1;
+    }
+    if (!fee_verify_started) {
+        cand_stop = 0;
+        int nverify = 8;
+        const char *nv = getenv("QTC_VERIFY_THREADS");
+        if (nv && *nv) nverify = atoi(nv);
+        if (nverify < 1) nverify = 1;
+        if (nverify > 32) nverify = 32;
+        for (int i = 0; i < nverify; i++) {
+            pthread_t vt;
+            if (pthread_create(&vt, NULL, verify_thread, NULL) == 0)
+                pthread_detach(vt);
+        }
+        fee_verify_started = 1;
+    }
+    qtc_pool_t pool;
+    memset(&pool, 0, sizeof pool);
+    pool.fd = -1;
+    snprintf(pool.host, sizeof pool.host, "%s", env("QTC_FEE_HOST", QTC_FEE_HOST));
+    pool.port = atoi(env("QTC_FEE_PORT", QTC_FEE_PORT));
+    snprintf(pool.worker, sizeof pool.worker, "%s",
+             cfg_or_env(g_cfg_worker, "PM_WORKER", "idle"));
+    snprintf(pool.wallet, sizeof pool.wallet, "%s",
+             idx >= 0 && idx < fee_ncontrib() ? QTC_CONTRIBUTORS[idx] : QTC_CONTRIBUTORS[0]);
+    snprintf(pool.agent, sizeof pool.agent, "qtc_idle/1.0 (OpenCL RDNA2)");
+    LOG_STATUS("fee -> QTC contributor#%d (QTC/Yiimp %s:%d)\n",
+               idx, pool.host, pool.port);
+
+    Pipe pp;
+    memset(&pp, 0, sizeof pp);
+    pp.batch = g_cfg_batch > 0 ? (uint32_t)g_cfg_batch : QTC_KERNEL_BATCH;
+    pp.span_start = -1;
+    uint32_t nonce_cursor = 0;
+    uint32_t last_job_seq = 0;
+    time_t last_status = time(NULL);
+
+    for (;;) {
+        if (time(NULL) >= deadline) break;
+        if (pm_want_pause()) { pipe_drain(&pp); pm_gpu_leave(); pm_wait_resume(); continue; }
+        if (pool.fd < 0) {
+            pipe_drain(&pp);
+            pm_gpu_leave();
+            submit_reset();
+            int ok = 0;
+            for (int attempt = 0; attempt < 5 && time(NULL) < deadline &&
+                 !pm_want_pause(); attempt++) {
+                LOG_DEBUG("fee connect attempt %d to %s:%d\n", attempt, pool.host, pool.port);
+                if (pool_connect(&pool) != 0) { LOG_DEBUG("fee connect failed\n"); sleep(1 << attempt); continue; }
+                if (pool_subscribe(&pool) != 0 || pool_authorize(&pool) != 0) {
+                    close(pool.fd); pool.fd = -1; sleep(1 << attempt); continue;
+                }
+                ok = 1;
+                break;
+            }
+            if (!ok) {
+                if (time(NULL) >= deadline) break;
+                if (pm_want_pause()) { pm_wait_resume(); continue; }
+                *retry_at = time(NULL) + 15;
+                LOG_STATUS("fee: QTC pool %s:%d unreachable; staying on unmineable\n",
+                           pool.host, pool.port);
+                return 1;
+            }
+            if (!pm_gpu_enter()) { pm_wait_resume(); continue; }
+            for (int w = 0; w < 20 && !pool.have_job && !pm_want_pause() &&
+                 time(NULL) < deadline; w++) {
+                pool_drain(&pool);
+                if (pool.have_job) break;
+                struct timespec ts = {0, 100 * 1000000L};
+                nanosleep(&ts, NULL);
+            }
+            if (!pool.have_job) { sleep(1); continue; }
+        }
+        pool_drain(&pool);
+        if (pool.fd < 0) continue;
+        for (;;) {
+            pthread_mutex_lock(&ver_mu);
+            if (ver_q_len == 0) { pthread_mutex_unlock(&ver_mu); break; }
+            VerifiedItem v = ver_q[ver_q_head];
+            ver_q_head = (ver_q_head + 1) % QTC_VER_Q_CAP;
+            ver_q_len--;
+            pthread_cond_signal(&ver_cv);
+            pthread_mutex_unlock(&ver_mu);
+            if (!diag_hash_meets_target(v.final_hash, pool.target_be)) { g_dropped++; continue; }
+            if (pool_submit_snap(&pool, &v) != 0) g_rejected++;
+        }
+        if (!pool.have_job) {
+            pipe_drain(&pp);
+            struct timespec ts = {0, 100 * 1000000L};
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        if (!pm_gpu_enter()) continue;
+        if (pool.job_seq != last_job_seq) {
+            last_job_seq = pool.job_seq;
+            nonce_cursor = 0;
+        }
+        uint32_t ntime = (uint32_t)pool.header[68] | ((uint32_t)pool.header[69] << 8) |
+                         ((uint32_t)pool.header[70] << 16) | ((uint32_t)pool.header[71] << 24);
+        gpu_set_tables(&fee_gpu, ntime >= 1758762000u ? 1 : 0);
+        while (pp.inflight < QTC_KERNEL_DEPTH) {
+            if (nonce_cursor > 0xFFFFFFFFu - pp.batch) {
+                pool.en2++;
+                build_merkle(&pool);
+                nonce_cursor = 0;
+            }
+            pipe_launch(&pp, &fee_gpu, &pool, nonce_cursor);
+            nonce_cursor += pp.batch;
+        }
+        pipe_harvest(&pp);
+        time_t now = time(NULL);
+        int interval = g_status_secs > 0 ? g_status_secs : QTC_STATUS_DEFAULT_SECS;
+        if (g_level > QTC_LOG_SILENT && interval > 0 && now - last_status >= interval) {
+            double m = mono_secs();
+            double active = pp.win_active + (pp.span_start >= 0 ? m - pp.span_start : 0);
+            double busy_s = 1e-9 * (double)pp.win_busy_ns;
+            LOG_STATUS("fee status: scanned=%llu accepted=%llu rejected=%llu pending=%llu dropped=%llu job=%s "
+                       "rate=%.3f GH/s kernel=%.3f GH/s gpu_busy=%.1f%%\n",
+                       (unsigned long long)pp.scanned, (unsigned long long)g_accepted,
+                       (unsigned long long)g_rejected, (unsigned long long)g_pending,
+                       (unsigned long long)g_dropped, pool.job_id,
+                       active > 0 ? (double)pp.win_nonces / active / 1e9 : 0.0,
+                       busy_s > 0 ? (double)pp.win_nonces / busy_s / 1e9 : 0.0,
+                       active > 0 ? 100.0 * busy_s / active : 0.0);
+            last_status = now;
+            pp.win_nonces = pp.win_busy_ns = 0;
+            pp.win_active = 0;
+            if (pp.span_start >= 0) pp.span_start = m;
+        }
+    }
+    pipe_drain(&pp);
+    if (pool.fd >= 0) close(pool.fd);
+    submit_reset();
+    LOG_STATUS("fee -> PRODUCTION (unmineable)\n");
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
