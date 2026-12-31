@@ -2025,7 +2025,14 @@ static int um_gpu_init(um_gpu_t *g) {
     g->prog = clCreateProgramWithSource(g->ctx, 1, (const char **)&src, &len, &err);
     free(src);
     if (!g->prog || err != CL_SUCCESS) { LOG_FATAL("clCreateProgramWithSource: %d\n", (int)err); return -1; }
-    err = clBuildProgram(g->prog, 1, &g->device, "-cl-std=CL1.2", NULL, NULL);
+    /* v4 kernel is built with -DFAST_REDUCE (inexact reduction on
+     * ~1-in-10^6 hashes). Safe only because the worker CPU-verifies
+     * every candidate (qtc_poseidon_hash + meets_target) before any
+     * submit; keep that check. QTC_POSEIDON_CL_OPTS appends extra flags. */
+    char build_opts[512];
+    snprintf(build_opts, sizeof build_opts, "-cl-std=CL1.2 -DFAST_REDUCE %s",
+             env("QTC_POSEIDON_CL_OPTS", ""));
+    err = clBuildProgram(g->prog, 1, &g->device, build_opts, NULL, NULL);
     if (err != CL_SUCCESS) {
         size_t loglen = 0;
         clGetProgramBuildInfo(g->prog, g->device, CL_PROGRAM_BUILD_LOG, 0, NULL, &loglen);
