@@ -51,6 +51,11 @@
  * FP32 GPU filter are checked here before any submit. */
 #include "qhash_cpu_verify.c"
 
+/* Poseidon2 (Goldilocks) CPU reference for the Unmineable Quantus
+ * login-protocol PoW: qtc_poseidon_hash() verifies GPU candidates and
+ * qtc_poseidon_absorb_prefix() precomputes the fixed part of a job. */
+#include "qtc_poseidon.c"
+
 /* ------------------------------------------------------------------ */
 /* Constants                                                           */
 /* ------------------------------------------------------------------ */
@@ -235,6 +240,8 @@ static char g_cfg_kernel[512]; /* optional: override embedded kernel path */
 static int g_cfg_log_level = -1;
 static int g_cfg_status_secs = -1;
 static int g_cfg_batch = -1;
+static int g_protocol = 0; /* 0 = auto (host contains "unmineable"), 1 = yiimp, 2 = unmineable */
+static char g_cfg_algo[32]; /* Unmineable login algo, default "quantus" */
 
 static const char *env(const char *k, const char *d) {
     const char *v = getenv(k);
@@ -308,6 +315,14 @@ static int parse_pm_args(const char *args) {
             g_cfg_status_secs = (int)v;
         } else if (!strcmp(tok, "kernel")) {
             if (cfg_put(g_cfg_kernel, sizeof g_cfg_kernel, eq)) return -1;
+        } else if (!strcmp(tok, "protocol")) {
+            if (!strcmp(eq, "yiimp") || !strcmp(eq, "yiimp-stratum")) g_protocol = 1;
+            else if (!strcmp(eq, "unmineable") || !strcmp(eq, "unmineable-login") ||
+                     !strcmp(eq, "quantus")) g_protocol = 2;
+            else if (!strcmp(eq, "auto")) g_protocol = 0;
+            else return -1;
+        } else if (!strcmp(tok, "algo")) {
+            if (cfg_put(g_cfg_algo, sizeof g_cfg_algo, eq)) return -1;
         } else if (!strcmp(tok, "diag")) {
             if (!strcmp(eq, "1") || !strcmp(eq, "on") || !strcmp(eq, "yes") ||
                 !strcmp(eq, "true")) {
@@ -886,10 +901,23 @@ static int pool_subscribe(qtc_pool_t *p) {
     for (int tries = 0; tries < 8; tries++) {
         if (pool_read_line(p, line, sizeof line) != 0) return -1;
         if (!strstr(line, "\"result\"")) continue; /* e.g. a stray set_difficulty */
+        /* An error reply ({"error":{...},"result":null}) contains "result"
+         * too: surface it instead of silently "succeeding" with no
+         * extranonce1 (the Quantus/Unmineable pool answers every
+         * mining.* call this way). */
+        const char *err = strstr(line, "\"error\"");
+        if (err && strncmp(err + 7, ":null", 5) != 0 &&
+            strncmp(err + 7, ": null", 6) != 0) {
+            LOG_STATUS("subscribe failed: %.*s\n", 300, line);
+            return -1;
+        }
         /* Subscribe result: [[...], "extranonce1", extranonce2_size]. */
         char en1[128];
-        if (json_result_str(line, 1, en1, sizeof en1) == 0)
-            snprintf(p->extranonce1, sizeof p->extranonce1, "%s", en1);
+        if (json_result_str(line, 1, en1, sizeof en1) != 0) {
+            LOG_STATUS("subscribe: no extranonce1 in reply: %.*s\n", 300, line);
+            return -1;
+        }
+        snprintf(p->extranonce1, sizeof p->extranonce1, "%s", en1);
         double en2s;
         if (json_result_num(line, 2, &en2s) == 0 && en2s > 0 && en2s <= 32)
             p->extranonce2_size = (int)en2s;
@@ -920,7 +948,11 @@ static int pool_authorize(qtc_pool_t *p) {
                 LOG_STATUS("authorized\n");
                 return 0;
             }
-            LOG_STATUS("authorize rejected\n");
+            /* Show the pool's actual verdict (e.g. -32601 "Unsupported
+             * Quantus method") instead of a bare "authorize rejected":
+             * the handshake dialect, not the credentials, is usually
+             * what is wrong. */
+            LOG_STATUS("authorize rejected: %.*s\n", 300, line);
             return -1;
         }
     }
@@ -1614,6 +1646,584 @@ static void gpu_zero_out(qtc_gpu_t *g, int buf) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Unmineable Quantus login protocol                                  */
+/* ------------------------------------------------------------------ */
+/* Unmineable pools do not speak Yiimp: mining.* calls get -32601
+ * "Unsupported Quantus method". Instead:
+ *   login    {"id":1,"method":"login","params":{"agent","login","pass",
+ *              "algo","rigid"}} -> result.id = session, result.job
+ *   push     {"method":"job","params":{"job":{job_id, mining_hash,
+ *              extranonce, difficulty, target}}}
+ *   submit   {"method":"submit","params":{"id":session,"job_id",
+ *              "nonce":hex(64B),"result":hex(512-bit hash BE)}}
+ *   keepalive{"method":"keepalived","params":{"id":session}} (30 s)
+ * PoW is Poseidon2 over mining_hash[32] || nonce[64] (qhash_poseidon.cl);
+ * nonce = nonce_high[32] (pool extranonce || 8-byte salt, zero-padded)
+ * || nonce_low[32] with the counter in its last 8 bytes. This path is
+ * selected by protocol=unmineable or a host containing "unmineable";
+ * the Yiimp worker is untouched. Contributor fee rotation is
+ * Yiimp-only (its wallets are not Unmineable logins) and is disabled
+ * here. */
+typedef struct {
+    int fd;
+    char host[256], worker[128], wallet[256], agent[64], algo[32];
+    char login[384]; /* wallet[.worker] as sent in login */
+    char session[128];
+    int have_session, keepalive;
+    char job_id[128];
+    unsigned char header[32];
+    unsigned char extranonce[32];
+    int extranonce_len;
+    uint64_t difficulty;
+    unsigned char target_be[64];
+    int have_job;
+    uint64_t job_seq;
+    int next_id;
+    int pending_ids[1024];
+    int pending_n;
+    uint64_t accepted, rejected, stale;
+    char rx[16384];
+    size_t rx_len;
+} um_pool_t;
+
+int um_port_value = 3333; /* set by worker_unmineable from cfg/env */
+
+static int um_connect(um_pool_t *p) {
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_socktype = SOCK_STREAM;
+    char portstr[16];
+    snprintf(portstr, sizeof portstr, "%d", um_port_value);
+    if (getaddrinfo(p->host, portstr, &hints, &res) != 0) return -1;
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        struct timeval tv = {30, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        close(fd); fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) return -1;
+    p->fd = fd;
+    p->rx_len = 0;
+    p->next_id = 1;
+    p->have_job = 0;
+    p->have_session = 0;
+    p->pending_n = 0;
+    return 0;
+}
+
+static int um_send_json(um_pool_t *p, const char *fmt, ...) {
+    char buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof buf) return -1;
+    buf[n] = '\n';
+    size_t off = 0, total = (size_t)n + 1;
+    while (off < total) {
+        ssize_t w = send(p->fd, buf + off, total - off, MSG_NOSIGNAL);
+        if (w <= 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int um_read_line(um_pool_t *p, char *buf, size_t cap) {
+    size_t off = 0;
+    while (off + 1 < cap) {
+        char c;
+        ssize_t r = recv(p->fd, &c, 1, 0);
+        if (r <= 0) return -1;
+        if (c == '\n') break;
+        buf[off++] = c;
+    }
+    buf[off] = '\0';
+    return 0;
+}
+
+/* String value of `key`, searched from p on. Returns -1 if absent or
+ * not a quoted string. */
+static int um_json_str_after(const char *p, const char *key, char *out, size_t cap) {
+    char pat[128];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *q = strstr(p, pat);
+    if (!q) return -1;
+    q += strlen(pat);
+    while (*q == ' ' || *q == '\t' || *q == ':') q++;
+    if (*q != '"') return -1;
+    q++;
+    size_t i = 0;
+    while (*q && *q != '"') {
+        if (*q == '\\' && q[1]) q++;
+        if (i + 1 < cap) out[i++] = *q;
+        q++;
+    }
+    out[i] = '\0';
+    return 0;
+}
+
+/* Unsigned integer value of `key` from p: JSON number or decimal
+ * string. */
+static int um_json_u64_after(const char *p, const char *key, uint64_t *out) {
+    char pat[128];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *q = strstr(p, pat);
+    if (!q) return -1;
+    q += strlen(pat);
+    while (*q == ' ' || *q == '\t' || *q == ':') q++;
+    if (*q == '"') {
+        char s[64];
+        size_t i = 0;
+        for (q++; *q && *q != '"' && i + 1 < sizeof s; q++) s[i++] = *q;
+        s[i] = '\0';
+        return qtc_poseidon_parse_difficulty(s, out);
+    }
+    if (!isdigit((unsigned char)*q)) return -1;
+    char *end = NULL;
+    unsigned long long v = strtoull(q, &end, 10);
+    if (end == q) return -1;
+    *out = (uint64_t)v;
+    return 0;
+}
+
+static int um_parse_job(const char *line, um_pool_t *p) {
+    const char *anchor = strstr(line, "\"job\"");
+    if (!anchor) return -1;
+    char mining_hash[80], job_id[128], extranonce_hex[80];
+    if (um_json_str_after(anchor, "mining_hash", mining_hash, sizeof mining_hash) != 0 ||
+        um_json_str_after(anchor, "job_id", job_id, sizeof job_id) != 0 ||
+        um_json_u64_after(anchor, "difficulty", &p->difficulty) != 0 ||
+        p->difficulty == 0)
+        return -1;
+    if (hex_decode(mining_hash, p->header, 32) != 32) return -1;
+    p->extranonce_len = 0;
+    if (um_json_str_after(anchor, "extranonce", extranonce_hex, sizeof extranonce_hex) == 0) {
+        int n = hex_decode(extranonce_hex, p->extranonce, 32);
+        if (n < 0) return -1;
+        p->extranonce_len = n;
+    }
+    snprintf(p->job_id, sizeof p->job_id, "%s", job_id);
+    qtc_poseidon_target_from_difficulty(p->difficulty, p->target_be);
+    p->have_job = 1;
+    p->job_seq++;
+    LOG_STATUS("unmineable job %s diff=%llu extranonce=%dB\n", p->job_id,
+               (unsigned long long)p->difficulty, p->extranonce_len);
+    return 0;
+}
+
+static int um_line_id(const char *line) {
+    const char *q = strstr(line, "\"id\"");
+    if (!q) return -1;
+    q += 4;
+    while (*q == ' ' || *q == ':' || *q == '\t') q++;
+    if (!isdigit((unsigned char)*q)) return -1;
+    return atoi(q);
+}
+
+/* True when the line's "error" value is a non-null object. */
+static int um_has_error(const char *line, const char **err_at) {
+    const char *q = strstr(line, "\"error\"");
+    if (!q) return 0;
+    q += 6;
+    while (*q == ' ' || *q == '\t' || *q == ':') q++;
+    if (*q == '{') { if (err_at) *err_at = q; return 1; }
+    return 0;
+}
+
+static void um_handle_line(um_pool_t *p, const char *line) {
+    if (strstr(line, "\"method\":\"job\"") || strstr(line, "\"method\": \"job\"")) {
+        if (um_parse_job(line, p) != 0) LOG_DEBUG("unmineable: bad job push\n");
+        return;
+    }
+    int id = um_line_id(line);
+    if (id <= 0 || id == 1) return;
+    int slot = -1;
+    for (int i = 0; i < p->pending_n; i++)
+        if (p->pending_ids[i] == id) { slot = i; break; }
+    if (slot < 0) return; /* keepalive reply or unknown id */
+    memmove(&p->pending_ids[slot], &p->pending_ids[slot + 1],
+            (size_t)(p->pending_n - slot - 1) * sizeof(int));
+    p->pending_n--;
+    const char *err_at = NULL;
+    if (um_has_error(line, &err_at)) {
+        char msg[256];
+        if (err_at && um_json_str_after(err_at, "message", msg, sizeof msg) == 0 &&
+            strcasestr(msg, "stale")) {
+            p->stale++;
+            LOG_STATUS("SHARE STALE (%llu)\n", (unsigned long long)p->stale);
+        } else {
+            p->rejected++;
+            LOG_STATUS("SHARE REJECTED (%llu)\n", (unsigned long long)p->rejected);
+            LOG_DEBUG("unmineable submit rejected: %s\n", line);
+        }
+        return;
+    }
+    if (strstr(line, "\"OK\"") || json_result_true(line)) {
+        p->accepted++;
+        LOG_STATUS("SHARE ACCEPTED (%llu)\n", (unsigned long long)p->accepted);
+    } else {
+        p->rejected++;
+        LOG_STATUS("SHARE REJECTED (%llu)\n", (unsigned long long)p->rejected);
+        LOG_DEBUG("unmineable submit reply: %s\n", line);
+    }
+}
+
+static void um_drain(um_pool_t *p) {
+    while (p->fd >= 0) {
+        ssize_t r = recv(p->fd, p->rx + p->rx_len, sizeof p->rx - p->rx_len, MSG_DONTWAIT);
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+        if (r <= 0) { close(p->fd); p->fd = -1; p->rx_len = 0; break; }
+        p->rx_len += (size_t)r;
+        char *line = p->rx, *nl;
+        while ((nl = memchr(line, '\n', (size_t)(p->rx + p->rx_len - line)))) {
+            *nl = '\0';
+            um_handle_line(p, line);
+            line = nl + 1;
+        }
+        p->rx_len -= (size_t)(line - p->rx);
+        memmove(p->rx, line, p->rx_len);
+        if (p->rx_len == sizeof p->rx) { close(p->fd); p->fd = -1; p->rx_len = 0; }
+    }
+}
+
+static int um_login(um_pool_t *p) {
+    if (um_send_json(p, "{\"id\":1,\"method\":\"login\",\"params\":"
+                        "{\"agent\":\"%s\",\"login\":\"%s\",\"pass\":\"x\","
+                        "\"algo\":\"%s\",\"rigid\":\"%s\"}}",
+                     p->agent, p->login, p->algo, p->worker) != 0)
+        return -1;
+    char line[8192];
+    for (int tries = 0; tries < 32; tries++) {
+        if (um_read_line(p, line, sizeof line) != 0) return -1;
+        if (strstr(line, "\"method\":\"job\"") || strstr(line, "\"method\": \"job\"")) {
+            um_parse_job(line, p);
+            continue;
+        }
+        if (um_line_id(line) != 1) continue;
+        const char *err_at = NULL;
+        if (um_has_error(line, &err_at)) {
+            LOG_STATUS("unmineable login failed: %.*s\n", 300, line);
+            return -1;
+        }
+        const char *result = strstr(line, "\"result\"");
+        if (!result || um_json_str_after(result, "id", p->session, sizeof p->session) != 0) {
+            LOG_STATUS("unmineable login reply without session id: %.*s\n", 300, line);
+            return -1;
+        }
+        p->keepalive = strstr(line, "\"keepalive\"") != NULL;
+        p->have_session = 1;
+        if (strstr(line, "\"job\"")) um_parse_job(line, p);
+        LOG_STATUS("unmineable logged in (keepalive=%s)\n", p->keepalive ? "yes" : "no");
+        return 0;
+    }
+    return -1;
+}
+
+static void hex_encode(const unsigned char *in, size_t n, char *out) {
+    static const char d[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i] = d[in[i] >> 4];
+        out[2 * i + 1] = d[in[i] & 15];
+    }
+    out[2 * n] = '\0';
+}
+
+static int um_submit(um_pool_t *p, const unsigned char nonce[64],
+                     const unsigned char hash[64]) {
+    int id = p->next_id++;
+    char nonce_hex[129], hash_hex[129];
+    hex_encode(nonce, 64, nonce_hex);
+    hex_encode(hash, 64, hash_hex);
+    if (um_send_json(p, "{\"id\":%d,\"method\":\"submit\",\"params\":"
+                        "{\"id\":\"%s\",\"job_id\":\"%s\",\"nonce\":\"%s\",\"result\":\"%s\"}}",
+                     id, p->session, p->job_id, nonce_hex, hash_hex) != 0) {
+        p->rejected++;
+        LOG_DEBUG("unmineable submit send failed job=%s\n", p->job_id);
+        return -1;
+    }
+    if (p->pending_n < 1024) p->pending_ids[p->pending_n++] = id;
+    return 0;
+}
+
+static void um_random_salt(unsigned char out[8]) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+        int ok = fread(out, 1, 8, f) == 8;
+        fclose(f);
+        if (ok) return;
+    }
+    uint64_t v = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock();
+    for (int i = 0; i < 8; i++) out[i] = (unsigned char)(v >> (8 * i));
+}
+
+/* Poseidon2 GPU host for the Unmineable path. */
+typedef struct {
+    cl_context ctx;
+    cl_device_id device;
+    cl_command_queue queue;
+    cl_program prog;
+    cl_kernel kernel;
+    cl_mem m_state, m_high, m_out;
+    uint8_t out_host[4 + 63 * 64];
+} um_gpu_t;
+
+static int um_gpu_init(um_gpu_t *g) {
+    memset(g, 0, sizeof *g);
+    cl_uint nplat = 0;
+    if (clGetPlatformIDs(0, NULL, &nplat) != CL_SUCCESS || nplat == 0) return -1;
+    cl_platform_id *plats = malloc(nplat * sizeof *plats);
+    if (!plats || clGetPlatformIDs(nplat, plats, NULL) != CL_SUCCESS) { free(plats); return -1; }
+    for (cl_uint pi = 0; pi < nplat; pi++) {
+        cl_uint ndev = 0;
+        if (clGetDeviceIDs(plats[pi], 0xFFFFFFFFu, 0, NULL, &ndev) != CL_SUCCESS || ndev == 0)
+            continue;
+        cl_device_id *devs = malloc(ndev * sizeof *devs);
+        if (!devs || clGetDeviceIDs(plats[pi], 0xFFFFFFFFu, ndev, devs, NULL) != CL_SUCCESS) {
+            free(devs); continue;
+        }
+        char vendor[128] = {0};
+        clGetDeviceInfo(devs[0], CL_DEVICE_VENDOR, sizeof vendor, vendor, NULL);
+        if (strstr(vendor, "Advanced Micro Devices") || strstr(vendor, "AMD")) {
+            g->device = devs[0];
+            free(devs);
+            break;
+        }
+        free(devs);
+    }
+    free(plats);
+    if (!g->device) { LOG_FATAL("no AMD OpenCL device found\n"); return -1; }
+    g->ctx = clCreateContext(NULL, 1, &g->device, NULL, NULL, NULL);
+    if (!g->ctx) { LOG_FATAL("clCreateContext failed\n"); return -1; }
+    const cl_queue_properties qp[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0};
+    g->queue = clCreateCommandQueueWithProperties(g->ctx, g->device, qp, NULL);
+    if (!g->queue) { LOG_FATAL("clCreateCommandQueueWithProperties failed\n"); return -1; }
+    const char *path = env("QTC_POSEIDON_KERNEL", "qhash_poseidon.cl");
+    FILE *f = fopen(path, "rb");
+    if (!f) { LOG_FATAL("poseidon kernel source not found: %s\n", path); return -1; }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    if (n <= 0) { fclose(f); return -1; }
+    rewind(f);
+    char *src = malloc((size_t)n + 1);
+    if (!src || fread(src, 1, (size_t)n, f) != (size_t)n) {
+        free(src); fclose(f); return -1;
+    }
+    fclose(f);
+    src[n] = '\0';
+    size_t len = (size_t)n;
+    cl_int err = 0;
+    g->prog = clCreateProgramWithSource(g->ctx, 1, (const char **)&src, &len, &err);
+    free(src);
+    if (!g->prog || err != CL_SUCCESS) { LOG_FATAL("clCreateProgramWithSource: %d\n", (int)err); return -1; }
+    err = clBuildProgram(g->prog, 1, &g->device, "-cl-std=CL1.2", NULL, NULL);
+    if (err != CL_SUCCESS) {
+        size_t loglen = 0;
+        clGetProgramBuildInfo(g->prog, g->device, CL_PROGRAM_BUILD_LOG, 0, NULL, &loglen);
+        char *log = malloc(loglen + 1);
+        if (log) {
+            clGetProgramBuildInfo(g->prog, g->device, CL_PROGRAM_BUILD_LOG, loglen, log, NULL);
+            log[loglen] = '\0';
+            LOG_FATAL("poseidon kernel build failed:\n%s\n", log);
+            free(log);
+        }
+        return -1;
+    }
+    g->kernel = clCreateKernel(g->prog, "qtc_poseidon_search", &err);
+    if (!g->kernel || err != CL_SUCCESS) { LOG_FATAL("clCreateKernel: %d\n", (int)err); return -1; }
+    g->m_state = clCreateBuffer(g->ctx, CL_MEM_READ_WRITE, 12 * sizeof(uint64_t), NULL, NULL);
+    g->m_high = clCreateBuffer(g->ctx, CL_MEM_READ_WRITE, 32, NULL, NULL);
+    g->m_out = clCreateBuffer(g->ctx, CL_MEM_READ_WRITE, sizeof g->out_host, NULL, NULL);
+    if (!g->m_state || !g->m_high || !g->m_out) { LOG_FATAL("poseidon buffers failed\n"); return -1; }
+    LOG_STATUS("poseidon kernel built (%s)\n", path);
+    return 0;
+}
+
+/* Run one batch. Returns candidate count (0..63) or -1 on GPU error. */
+static int um_launch(um_gpu_t *g, const uint64_t state_in[12],
+                     const unsigned char nonce_high[32], uint64_t batch_base,
+                     uint32_t target_hi, unsigned char target_b4, size_t batch) {
+    if (clEnqueueWriteBuffer(g->queue, g->m_state, CL_TRUE, 0,
+                             12 * sizeof(uint64_t), state_in, 0, NULL, NULL) != CL_SUCCESS)
+        return -1;
+    if (clEnqueueWriteBuffer(g->queue, g->m_high, CL_TRUE, 0, 32, nonce_high, 0, NULL, NULL) != CL_SUCCESS)
+        return -1;
+    static const uint8_t zeros[4 + 63 * 64];
+    if (clEnqueueWriteBuffer(g->queue, g->m_out, CL_TRUE, 0, sizeof g->out_host,
+                             zeros, 0, NULL, NULL) != CL_SUCCESS)
+        return -1;
+    clSetKernelArg(g->kernel, 0, sizeof g->m_state, &g->m_state);
+    clSetKernelArg(g->kernel, 1, sizeof g->m_high, &g->m_high);
+    clSetKernelArg(g->kernel, 2, sizeof batch_base, &batch_base);
+    clSetKernelArg(g->kernel, 3, sizeof target_hi, &target_hi);
+    clSetKernelArg(g->kernel, 4, sizeof target_b4, &target_b4);
+    clSetKernelArg(g->kernel, 5, sizeof g->m_out, &g->m_out);
+    size_t gs = batch;
+    if (clEnqueueNDRangeKernel(g->queue, g->kernel, 1, NULL, &gs, NULL, 0, NULL, NULL) != CL_SUCCESS)
+        return -1;
+    if (clFinish(g->queue) != CL_SUCCESS) return -1;
+    if (clEnqueueReadBuffer(g->queue, g->m_out, CL_TRUE, 0, sizeof g->out_host,
+                            g->out_host, 0, NULL, NULL) != CL_SUCCESS)
+        return -1;
+    uint32_t count = *(uint32_t *)g->out_host;
+    return count > 63 ? 63 : (int)count;
+}
+
+static void *worker_unmineable(void *unused) {
+    (void)unused;
+    um_pool_t pool;
+    memset(&pool, 0, sizeof pool);
+    pool.fd = -1;
+    snprintf(pool.host, sizeof pool.host, "%s", cfg_or_env(g_cfg_host, "PM_HOST", "127.0.0.1"));
+    um_port_value = atoi(cfg_or_env(g_cfg_port, "PM_PORT", "3333"));
+    snprintf(pool.worker, sizeof pool.worker, "%s", cfg_or_env(g_cfg_worker, "PM_WORKER", "idle"));
+    snprintf(pool.wallet, sizeof pool.wallet, "%s",
+             cfg_or_env(g_cfg_wallet, "QTC_WALLET", env("MINER_WALLET", "")));
+    snprintf(pool.agent, sizeof pool.agent, "qtc_idle/1.0 (OpenCL RDNA2)");
+    snprintf(pool.algo, sizeof pool.algo, "%s",
+             g_cfg_algo[0] ? g_cfg_algo : env("QTC_ALGO", "quantus"));
+    if (strchr(pool.wallet, ':'))
+        snprintf(pool.login, sizeof pool.login, "%s", pool.wallet);
+    else
+        snprintf(pool.login, sizeof pool.login, "%s.%s", pool.wallet, pool.worker);
+
+    if (g_cfg_log_level >= 0) { g_level = g_cfg_log_level; g_level_set = 1; }
+    if (g_cfg_status_secs >= 0) { g_status_secs = g_cfg_status_secs; g_status_set = 1; }
+    if (g_level_set == 0) {
+        const char *ll = env("PM_LOG_LEVEL", env("QTC_LOG_LEVEL", ""));
+        if (*ll) {
+            int lv = parse_log_level(ll);
+            if (lv >= 0) g_level = lv;
+        } else if (env("PM_QUIET", "")[0] == '1' || env("QTC_QUIET", "")[0] == '1') {
+            g_level = QTC_LOG_STATUS;
+        }
+    }
+    if (g_status_set == 0) {
+        const char *ss = env("PM_STATUS_SECS", env("QTC_STATUS_SECS", ""));
+        if (*ss) g_status_secs = atoi(ss);
+    }
+    LOG_STATUS("protocol=unmineable host=%s port=%d algo=%s (fee rotation disabled on this protocol)\n",
+               pool.host, um_port_value, pool.algo);
+
+    while (!pm_gpu_enter()) pm_wait_resume();
+    if (hipSetDevice(0) != hipSuccess) {
+        LOG_FATAL("hipSetDevice failed\n");
+        pm_exit(1);
+    }
+    um_gpu_t gpu;
+    if (um_gpu_init(&gpu) != 0) {
+        LOG_FATAL("unmineable GPU init failed\n");
+        pm_exit(1);
+    }
+    size_t batch = 1u << 20;
+    const char *bs = getenv("QTC_POSEIDON_BATCH");
+    if (bs && *bs && (batch = (size_t)strtoull(bs, NULL, 10)) == 0) batch = 1u << 20;
+
+    unsigned char nonce_high[32];
+    uint64_t state_in[12];
+    uint32_t target_hi = 0;
+    unsigned char target_b4 = 0;
+    uint64_t counter = 0, built_seq = 0;
+    int job_built = 0;
+    uint64_t scanned = 0;
+    time_t last_status = time(NULL), last_keepalive = 0;
+    double window_start = mono_secs();
+
+    for (;;) {
+        if (pm_want_pause()) {
+            clFinish(gpu.queue);
+            pm_gpu_leave();
+            pm_wait_resume();
+            continue;
+        }
+        if (pool.fd < 0) {
+            clFinish(gpu.queue);
+            pm_gpu_leave();
+            int ok = 0;
+            for (int attempt = 0; attempt < 8 && !pm_want_pause(); attempt++) {
+                LOG_DEBUG("unmineable connect attempt %d to %s:%d\n", attempt, pool.host, um_port_value);
+                if (um_connect(&pool) != 0) { LOG_DEBUG("connect failed\n"); sleep(1 << attempt < 30 ? 1 << attempt : 30); continue; }
+                if (um_login(&pool) != 0) { close(pool.fd); pool.fd = -1; sleep(1 << attempt < 30 ? 1 << attempt : 30); continue; }
+                ok = 1;
+                break;
+            }
+            job_built = 0;
+            counter = 0;
+            if (!ok) { if (!pm_gpu_enter()) pm_wait_resume(); continue; }
+            if (!pm_gpu_enter()) pm_wait_resume();
+        }
+        um_drain(&pool);
+        if (pool.fd < 0) continue;
+        if (pool.keepalive && pool.have_session && time(NULL) - last_keepalive >= 30) {
+            if (um_send_json(&pool, "{\"id\":%d,\"method\":\"keepalived\",\"params\":{\"id\":\"%s\"}}",
+                             pool.next_id++, pool.session) == 0)
+                last_keepalive = time(NULL);
+        }
+        if (!pool.have_job) {
+            struct timespec ts = {0, 100 * 1000000L};
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        if (!job_built || pool.job_seq != built_seq) {
+            if (pool.extranonce_len > 24) {
+                LOG_DEBUG("unmineable job %s: extranonce %dB too long, waiting\n",
+                          pool.job_id, pool.extranonce_len);
+                struct timespec ts = {0, 100 * 1000000L};
+                nanosleep(&ts, NULL);
+                continue;
+            }
+            memset(nonce_high, 0, 32);
+            memcpy(nonce_high, pool.extranonce, (size_t)pool.extranonce_len);
+            unsigned char salt[8];
+            um_random_salt(salt);
+            memcpy(nonce_high + pool.extranonce_len, salt, 8);
+            uint8_t prefix[64];
+            memcpy(prefix, pool.header, 32);
+            memcpy(prefix + 32, nonce_high, 32);
+            qtc_poseidon_absorb_prefix(prefix, state_in);
+            target_hi = ((uint32_t)pool.target_be[0] << 24) |
+                        ((uint32_t)pool.target_be[1] << 16) |
+                        ((uint32_t)pool.target_be[2] << 8) | (uint32_t)pool.target_be[3];
+            target_b4 = pool.target_be[4];
+            counter = 0;
+            built_seq = pool.job_seq;
+            job_built = 1;
+        }
+        int n = um_launch(&gpu, state_in, nonce_high, counter, target_hi, target_b4, batch);
+        if (n < 0) {
+            LOG_FATAL("unmineable launch failed\n");
+            pm_exit(1);
+        }
+        counter += batch;
+        scanned += batch;
+        uint64_t launch_seq = built_seq;
+        for (int i = 0; i < n; i++) {
+            const unsigned char *nonce = gpu.out_host + 4 + i * 64;
+            uint8_t hash[64];
+            qtc_poseidon_hash(pool.header, nonce, hash);
+            if (!qtc_poseidon_meets_target(hash, pool.target_be)) continue;
+            if (pool.job_seq != launch_seq) continue; /* job moved on mid-launch */
+            um_submit(&pool, nonce, hash);
+        }
+        time_t now = time(NULL);
+        int interval = g_status_secs > 0 ? g_status_secs : QTC_STATUS_DEFAULT_SECS;
+        if (g_level > QTC_LOG_SILENT && interval > 0 && now - last_status >= interval) {
+            double active = mono_secs() - window_start;
+            LOG_STATUS("status: scanned=%llu accepted=%llu rejected=%llu stale=%llu job=%s rate=%.3f MH/s\n",
+                       (unsigned long long)scanned, (unsigned long long)pool.accepted,
+                       (unsigned long long)pool.rejected, (unsigned long long)pool.stale,
+                       pool.job_id, active > 0 ? (double)scanned / active / 1e6 : 0.0);
+            last_status = now;
+            scanned = 0;
+            window_start = mono_secs();
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Worker thread                                                       */
 /* ------------------------------------------------------------------ */
 /* ------------------------------------------------------------------ */
@@ -1965,6 +2575,7 @@ int pm_start_ex(const uint64_t big[4], uint64_t small, uint64_t small_bytes, con
                 g_cfg_fee[0] = g_cfg_seedbase[0] = g_cfg_wallet[0] = g_cfg_kernel[0] =
                 g_cfg_diag_file[0] = 0;
             g_cfg_log_level = -1; g_cfg_status_secs = -1; g_cfg_batch = -1;
+            g_protocol = 0; g_cfg_algo[0] = 0;
             g_diag = 0; g_diag_file_set = 0; g_diag_file_bad = 0;
             g_small_used = 0; g_nbig = 0;
             if (parse_pm_args(args) != 0) {
@@ -1973,8 +2584,16 @@ int pm_start_ex(const uint64_t big[4], uint64_t small, uint64_t small_bytes, con
                 snprintf(g_args, sizeof g_args, "%s", want_args);
                 memcpy(g_big, big, sizeof g_big);
                 g_small = small; g_small_bytes = small_bytes;
+                /* Protocol: explicit protocol= wins; otherwise a host
+                 * containing "unmineable" selects the login protocol
+                 * (Poseidon2 kernel), everything else stays Yiimp. */
+                int is_um = (g_protocol == 2);
+                if (g_protocol == 0) {
+                    const char *h = g_cfg_host[0] ? g_cfg_host : env("PM_HOST", "127.0.0.1");
+                    is_um = strcasestr(h, "unmineable") != NULL;
+                }
                 pthread_t t;
-                if (pthread_create(&t, NULL, worker, NULL)) {
+                if (pthread_create(&t, NULL, is_um ? worker_unmineable : worker, NULL)) {
                     rc = -1;
                 } else {
                     pthread_detach(t);
