@@ -2068,7 +2068,8 @@ static int um_launch(um_gpu_t *g, const uint64_t state_in[12],
     clSetKernelArg(g->kernel, 4, sizeof target_b4, &target_b4);
     clSetKernelArg(g->kernel, 5, sizeof g->m_out, &g->m_out);
     size_t gs = batch;
-    if (clEnqueueNDRangeKernel(g->queue, g->kernel, 1, NULL, &gs, NULL, 0, NULL, NULL) != CL_SUCCESS)
+    size_t local = 256; /* v2 kernel: work-group 256 measured ~2x vs no local size */
+    if (clEnqueueNDRangeKernel(g->queue, g->kernel, 1, NULL, &gs, &local, 0, NULL, NULL) != CL_SUCCESS)
         return -1;
     if (clFinish(g->queue) != CL_SUCCESS) return -1;
     if (clEnqueueReadBuffer(g->queue, g->m_out, CL_TRUE, 0, sizeof g->out_host,
@@ -2124,9 +2125,9 @@ static void *worker_unmineable(void *unused) {
         LOG_FATAL("unmineable GPU init failed\n");
         pm_exit(1);
     }
-    size_t batch = 1u << 20;
+    size_t batch = 1u << 22; /* 4 Mi: best measured for the v2 kernel */
     const char *bs = getenv("QTC_POSEIDON_BATCH");
-    if (bs && *bs && (batch = (size_t)strtoull(bs, NULL, 10)) == 0) batch = 1u << 20;
+    if (bs && *bs && (batch = (size_t)strtoull(bs, NULL, 10)) == 0) batch = 1u << 22;
 
     unsigned char nonce_high[32];
     uint64_t state_in[12];
