@@ -14,6 +14,11 @@ if [[ -n "${QTC_KERNEL_SOURCE:-}" ]]; then
 else
     EXTRA=()
 fi
+# Same for the Poseidon2 (Unmineable) kernel: bake an absolute default
+# so the worker finds it regardless of the engine's cwd.
+if [[ -n "${QTC_POSEIDON_KERNEL:-}" ]]; then
+    EXTRA+=(-DQTC_POSEIDON_KERNEL="\"$QTC_POSEIDON_KERNEL\"")
+fi
 
 hipcc -O2 -shared -fPIC -I. -I/opt/rocm/include \
       -D__HIP_PLATFORM_AMD__ \

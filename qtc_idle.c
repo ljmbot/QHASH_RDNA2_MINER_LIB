@@ -1971,6 +1971,12 @@ typedef struct {
     uint8_t out_host[4 + 63 * 64];
 } um_gpu_t;
 
+/* Poseidon2 kernel source path: env QTC_POSEIDON_KERNEL wins, else the
+ * build-time default (build.sh bakes an absolute path when
+ * QTC_POSEIDON_KERNEL is set; the engine's cwd is not qhash-idle). */
+#ifndef QTC_POSEIDON_KERNEL
+#define QTC_POSEIDON_KERNEL "qhash_poseidon.cl"
+#endif
 static int um_gpu_init(um_gpu_t *g) {
     memset(g, 0, sizeof *g);
     cl_uint nplat = 0;
@@ -2001,7 +2007,7 @@ static int um_gpu_init(um_gpu_t *g) {
     const cl_queue_properties qp[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0};
     g->queue = clCreateCommandQueueWithProperties(g->ctx, g->device, qp, NULL);
     if (!g->queue) { LOG_FATAL("clCreateCommandQueueWithProperties failed\n"); return -1; }
-    const char *path = env("QTC_POSEIDON_KERNEL", "qhash_poseidon.cl");
+    const char *path = env("QTC_POSEIDON_KERNEL", QTC_POSEIDON_KERNEL);
     FILE *f = fopen(path, "rb");
     if (!f) { LOG_FATAL("poseidon kernel source not found: %s\n", path); return -1; }
     fseek(f, 0, SEEK_END);
