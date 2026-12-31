@@ -36,7 +36,7 @@ snapshot() { # tag -> load-time power/temp/clock/voltage snapshot (sampled
         t=$(rocm-smi --showtemp 2>/dev/null | grep -m1 'junction' | sed -E 's/.*:\s*([0-9.]+).*/\1/')
         s=$(rocm-smi --showclocks 2>/dev/null | grep -m1 'sclk clock level' | grep -oE '[0-9]+Mhz' | head -1 | tr -d 'Mhz')
         [ -n "$p" ] && awk -v a="$p" -v b="$mp" 'BEGIN { exit !(a > b) }' && mp=$p
-        [ -n "$t" ] && [ "$t" -gt "$mt" ] 2>/dev/null && mt=$t
+        [ -n "$t" ] && awk -v a="$t" -v b="$mt" 'BEGIN { exit !(a > b) }' && mt=$t
         [ -n "$s" ] && [ "$s" -gt "$ms" ] 2>/dev/null && ms=$s
         sleep 1
     done
