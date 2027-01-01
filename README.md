@@ -21,6 +21,14 @@ gfx1031, RX 6600 / 6700 / 6800 series).
   recurrence, SHA-256 header midstate, 256-work-item groups). Read
   from disk at startup; `QTC_KERNEL_SOURCE` can bake an absolute
   path in at build time.
+- `qhash_poseidon_v7s.cl` — production Poseidon2 (Goldilocks)
+  search kernel for the Unmineable/Quantus login protocol.
+  `qhash_poseidon_v4.cl` and `qhash_poseidon_v6s.cl` are the
+  earlier assembly variants kept for A/B comparison. Baked in
+  with `QTC_POSEIDON_KERNEL` at build time.
+- `qtc_poseidon.c` — CPU Poseidon2 reference used to verify
+  GPU candidates on the Unmineable path. Included into
+  `qtc_idle.c` at build time.
 - `qhash_cpu_verify.c` — the FP64 CPU re-verification the kernel
   contract requires. Candidates from the FP32 GPU filter are
   checked here (full target, zero-byte rule) before any submit.
@@ -55,6 +63,7 @@ That produces `build/libqtc_idle.so` plus the `test_cpu_verify`,
 python3 test_smoke.py          # start/pause/args/pm_alloc §3 table
 python3 test_strict_pool.py    # fake pool, independent NumPy checker
 python3 test_fee.py            # fee window loopback (fake pool)
+python3 test_fee_unmineable.py # cross-protocol fee loopback (fake pools, incl. window expiry)
 python3 test_diag_pool.py      # diagnostic-mode records (fake pool, forced rejects)
 ./build/test_cpu_verify        # 12/12 mainnet vectors
 ./build/test_diag              # diag record format / error extraction
@@ -69,7 +78,13 @@ python3 test_diag_pool.py      # diagnostic-mode records (fake pool, forced reje
 Produces `build/libqtc_idle.so` plus the `test_cpu_verify`,
 `find_winner` and `check_nonce` helpers. Requires the ROCm HIP
 toolchain (`hipcc`), OpenCL headers (`/usr/include/CL/cl.h`), and
-zlib.
+zlib. Bake absolute kernel paths for engines whose cwd is not
+this repo:
+
+```
+QTC_KERNEL_SOURCE="$PWD/qhash_rdna2_v2.cl" \
+QTC_POSEIDON_KERNEL="$PWD/qhash_poseidon_v7s.cl" ./build.sh
+```
 
 ## Test
 
@@ -79,6 +94,7 @@ python3 test_smoke.py          # start/pause/args/pm_alloc §3 table
 python3 test_strict_pool.py    # fake pool, independent NumPy checker
 python3 test_strict_pool.py build/libqtc_idle.so --raise-mid-job 4  # mid-job difficulty raise
 python3 test_fee.py            # fee window loopback (fake pool)
+python3 test_fee_unmineable.py # cross-protocol fee loopback (fake pools, incl. window expiry)
 python3 test_diag_pool.py      # diagnostic-mode records (fake pool, forced rejects)
 ./build/test_cpu_verify        # 12/12 mainnet vectors
 ./build/test_diag              # diag record format / error extraction
@@ -121,32 +137,10 @@ Recognised keys: `host`, `port`, `worker`, `wallet`, `outdir`, `fee`,
 `batch`, `diag`, `diag_file`, `protocol`, `algo`. Values fall back to the `PM_*` / `QTC_*`
 environment variables, then to the defaults in `qtc_idle.c`.
 
-## Contributor fee
-
-`fee=<percent>` defaults to 0.5: the first `fee * 36` seconds of
-every hour the worker mines for the contributor list
-(`QTC_CONTRIBUTORS` in `qtc_idle.c`, operator first), then returns
-to production. `fee=0` disables it entirely.
-
-- Production on a Yiimp QTC pool: fee windows stay on the same pool
-  and rotate the wallet (`test_fee.py`).
-- Production on Unmineable (Quantus): fee windows switch protocol
-  and mine QTC on a fixed Yiimp pool (`QTC_FEE_HOST` /
-  `QTC_FEE_PORT` in `qtc_idle.c`, `qtc-sg.lproute.com:8610`, worker
-  = the production worker; the env names are test-only overrides,
-  not arguments). The Yiimp GPU context is built once and cached;
-  a fee-pool connect failure skips the window and production
-  continues (`test_fee_unmineable.py`).
-
-Windows are stateless wall-clock; switches happen at batch
-boundaries with the GPU drained. With a single-entry contributor
-list on Yiimp production the fee is a no-op; on Unmineable
-production every window is a real QTC switch.
-
 ## Performance
 
-Measured on an RX 6800 XT (gfx1030, ROCm 7.2) with the current
-kernel, 2026-12-29. Power throttled to the card's minimum and no
+QHash (Yiimp/QTC) kernel, measured on an RX 6800 XT (gfx1030,
+ROCm 7.2), 2026-12-29. Power throttled to the card's minimum and no
 clock or voltage tweaks.
 
 | Measurement | Result |
@@ -158,8 +152,23 @@ clock or voltage tweaks.
 The card's hardware power floor is 231 W, so mining runs at about
 231 W under load; the earlier 104.5 W mean / 119.0 W peak figures
 were from a pre-pipeline build and are not representative. The
-kernel ceiling for this card is about 2.3–2.6 GH/s. The status
-line reports three figures: `rate` (scanned nonces per active
+kernel ceiling for this card is about 2.3–2.6 GH/s.
+
+Poseidon2 (Quantus/Unmineable) kernel, measured on the same RX
+6800 XT at a 2000 MHz sclk OD lock (-50 mV), local 64, batch 8M,
+20 s x 2 rounds, all correctness gates passing. v7s is production:
+
+| Kernel | MH/s (round 1 / round 2) | Power |
+| --- | --- | --- |
+| `qhash_poseidon_v4.cl` | 196.2 / 196.3 | ~108 W |
+| `qhash_poseidon_v6s.cl` | 211.1 / 211.1 | ~116 W |
+| `qhash_poseidon_v7s.cl` | 234.2 / 234.2 | ~108 W |
+
+Live on the idle miner at the same lock: ~227 MH/s at ~122 W with
+memory clock at its lowest (96 MHz) DPM level — memory bandwidth
+is not on the hot path.
+
+The status line reports three figures: `rate` (scanned nonces per active
 second), `kernel` (nonces per kernel-executing second) and
 `gpu_busy` (share of mining time a kernel was executing). A low
 `gpu_busy` points to the host, a low `kernel` figure to the kernel
