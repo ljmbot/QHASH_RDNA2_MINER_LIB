@@ -421,7 +421,15 @@ typedef struct {
  * production, where time(NULL) is used. */
 static time_t fee_now(void) {
     const char *v = getenv("QTC_FEE_NOW");
-    if (v && *v) return (time_t)strtoll(v, NULL, 10);
+    if (v && *v) {
+        /* Test-only pinned clock, advancing with real time from the
+         * pin point so a window can expire during a loopback run
+         * (a frozen pin could never cross its deadline). */
+        static time_t pin_base = 0, pin_real = 0;
+        static int pin_init = 0;
+        if (!pin_init) { pin_base = (time_t)strtoll(v, NULL, 10); pin_real = time(NULL); pin_init = 1; }
+        return pin_base + (time(NULL) - pin_real);
+    }
     return time(NULL);
 }
 static int fee_window_active(time_t t, int fee_seconds) {
@@ -2192,7 +2200,7 @@ static void *worker_unmineable(void *unused) {
         if (fee.enabled && fee_window_active(fee_now(), fee.fee_seconds) &&
             time(NULL) >= fee.retry_at) {
             time_t now_fee = fee_now();
-            run_qtc_fee_session((now_fee / 3600 + 1) * 3600,
+            run_qtc_fee_session((now_fee / 3600) * 3600 + fee.fee_seconds,
                                 fee_window_contrib(now_fee), &fee.retry_at);
             continue;
         }
@@ -2610,8 +2618,8 @@ static void *worker(void *unused) {
 /* Cross-protocol fee session (Unmineable production -> QTC/Yiimp)    */
 /* ------------------------------------------------------------------ */
 /* Mines the QTC Yiimp fee pool as QTC_CONTRIBUTORS[idx] until
- * `deadline` (next hour boundary), then returns so the caller can
- * resume the Unmineable session. The Yiimp GPU context and the
+ * `deadline` (end of the fee window: start of hour + fee_seconds),
+ * then returns so the caller can resume the Unmineable session. The Yiimp GPU context and the
  * FP64 verify threads are built once and cached across windows;
  * only the pool connection and job state are per-burst. A fee-pool
  * connect failure returns 1 with *retry_at set (production
@@ -2665,14 +2673,14 @@ static int run_qtc_fee_session(time_t deadline, int idx, time_t *retry_at) {
     time_t last_status = time(NULL);
 
     for (;;) {
-        if (time(NULL) >= deadline) break;
+        if (fee_now() >= deadline) break;
         if (pm_want_pause()) { pipe_drain(&pp); pm_gpu_leave(); pm_wait_resume(); continue; }
         if (pool.fd < 0) {
             pipe_drain(&pp);
             pm_gpu_leave();
             submit_reset();
             int ok = 0;
-            for (int attempt = 0; attempt < 5 && time(NULL) < deadline &&
+            for (int attempt = 0; attempt < 5 && fee_now() < deadline &&
                  !pm_want_pause(); attempt++) {
                 LOG_DEBUG("fee connect attempt %d to %s:%d\n", attempt, pool.host, pool.port);
                 if (pool_connect(&pool) != 0) { LOG_DEBUG("fee connect failed\n"); sleep(1 << attempt); continue; }
@@ -2683,7 +2691,7 @@ static int run_qtc_fee_session(time_t deadline, int idx, time_t *retry_at) {
                 break;
             }
             if (!ok) {
-                if (time(NULL) >= deadline) break;
+                if (fee_now() >= deadline) break;
                 if (pm_want_pause()) { pm_wait_resume(); continue; }
                 *retry_at = time(NULL) + 15;
                 LOG_STATUS("fee: QTC pool %s:%d unreachable; staying on unmineable\n",
@@ -2692,7 +2700,7 @@ static int run_qtc_fee_session(time_t deadline, int idx, time_t *retry_at) {
             }
             if (!pm_gpu_enter()) { pm_wait_resume(); continue; }
             for (int w = 0; w < 20 && !pool.have_job && !pm_want_pause() &&
-                 time(NULL) < deadline; w++) {
+                 fee_now() < deadline; w++) {
                 pool_drain(&pool);
                 if (pool.have_job) break;
                 struct timespec ts = {0, 100 * 1000000L};

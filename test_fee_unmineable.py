@@ -231,6 +231,20 @@ def main():
     assert not yiimp.authorized_wallets, \
         f"PHASE B: Yiimp fee pool must not be used outside a window, got {yiimp.authorized_wallets}"
     print("PHASE B OK: Unmineable used, fee pool untouched")
+
+    # Phase C: pinned 10 s before the 360 s window ends -> fee first,
+    # then the session must expire at window end and fall back to
+    # Unmineable on its own (no restart). A deadline of the next
+    # hour boundary would stay on Yiimp for the whole run.
+    yiimp, um = YiimpPool(), UnmineablePool()
+    try:
+        run_phase(yiimp, um, EVEN_HOUR + 350, "PHASE C (window expiry)", seconds=25)
+    finally:
+        yiimp.close(); um.close()
+    assert OPERATOR in yiimp.authorized_wallets, \
+        f"PHASE C: expected Yiimp authorize as {OPERATOR}, got {yiimp.authorized_wallets}"
+    assert um.logins, "PHASE C: expected Unmineable login after window expiry"
+    print("PHASE C OK: fee expired at window end, back to Unmineable")
     print("CROSS-PROTOCOL FEE TEST PASSED")
 
 
