@@ -1,22 +1,21 @@
 # libqtc_idle.so — QTC idle-miner library
 
 A shared library for mining Qubitcoin (QTC) with the QHash algorithm
-on the GPU, only while the host engine is idle. It drains cleanly
-when the next request arrives. Built for AMD RDNA2 cards (gfx1030 /
+on the GPU, but only while the host engine is idle. It stops when
+the next request arrives. Built for AMD RDNA2 cards (gfx1030 /
 gfx1031, RX 6600 / 6700 / 6800 series).
 
 ## What's inside
 
-- `qtc_idle.c` — the library. One detached worker thread,
-  `pm_start_ex` / `pm_start` / `pm_pause` with the spec's pinning
-  rules, the `pm_gpu_enter` / `pm_gpu_leave` / `pm_wait_resume` /
-  `pm_exit` / `pm_want_pause` / `pm_gpu_reenter` discipline, and a
-  `pm_alloc` that carves from the engine-supplied `big`/`small`
-  ranges per spec §3. The worker drives a plain-TCP stratum
-  client (`mining.subscribe` → `mining.authorize` →
-  `mining.notify` / `mining.set_difficulty` → `mining.submit`),
-  with bounded reconnect backoff, network work outside the GPU
-  loan.
+- `qtc_idle.c`: the library. One detached worker thread using
+  `pm_start_ex` / `pm_start` / `pm_pause`, the GPU-loan discipline
+  (`pm_gpu_enter`, `pm_gpu_leave`, `pm_wait_resume`, `pm_exit`,
+  `pm_want_pause`, `pm_gpu_reenter`), and a `pm_alloc` that carves
+  memory from the engine-supplied `big`/`small` ranges per spec §3.
+  The worker talks plain TCP stratum: `mining.subscribe`, then
+  `mining.authorize`, `mining.notify`, `mining.set_difficulty`,
+  `mining.submit`, with bounded reconnect backoff. Network work
+  stays outside the GPU loan.
 - `qhash_rdna2_v2.cl` — the QHash search kernel (4-variable
   recurrence, SHA-256 header midstate, 256-work-item groups). Read
   from disk at startup; `QTC_KERNEL_SOURCE` can bake an absolute
@@ -37,9 +36,9 @@ gfx1031, RX 6600 / 6700 / 6800 series).
 
 ## Quick start (Ubuntu)
 
-You need an AMD RX 6600, 6700 or 6800 series card (RDNA2) and ROCm
-installed. The build uses `hipcc`, so install the HIP packages from
-the ROCm apt repository (see <https://rocm.docs.amd.com>), then:
+You need an RX 6600, 6700, or 6800 series card (RDNA2) and ROCm.
+The build uses `hipcc`, so install the HIP packages from the ROCm
+apt repository (see <https://rocm.docs.amd.com>):
 
 ```
 sudo apt update
@@ -140,8 +139,8 @@ environment variables, then to the defaults in `qtc_idle.c`.
 ## Performance
 
 QHash (Yiimp/QTC) kernel, measured on an RX 6800 XT (gfx1030,
-ROCm 7.2), 2026-12-29. Power throttled to the card's minimum and no
-clock or voltage tweaks.
+ROCm 7.2), 2026-12-29, at the card's power limit with no clock or
+voltage changes.
 
 | Measurement | Result |
 | --- | --- |
@@ -149,14 +148,15 @@ clock or voltage tweaks.
 | Live pool, difficulty 32, 300 s (`perf_hero.py`) | 2.24 GH/s scanned, 2.40 GH/s kernel, 93.8% GPU busy |
 | Live pool, qverse (`status` line) | 2.38 GH/s scanned, 2.55 GH/s kernel, 93.4% GPU busy, 231 W, 71 °C |
 
-The card's hardware power floor is 231 W, so mining runs at about
-231 W under load; the earlier 104.5 W mean / 119.0 W peak figures
-were from a pre-pipeline build and are not representative. The
+With the 231 W power cap in place, mining runs at about 231 W
+under load. The earlier 104.5 W mean / 119.0 W peak figures came
+from a pre-pipeline build, so they don't represent this one. The
 kernel ceiling for this card is about 2.3–2.6 GH/s.
 
 Poseidon2 (Quantus/Unmineable) kernel, measured on the same RX
 6800 XT at a 2000 MHz sclk OD lock (-50 mV), local 64, batch 8M,
-20 s x 2 rounds, all correctness gates passing. v7s is production:
+20 s x 2 rounds, each passing the search gate against the CPU
+reference. v7s is production:
 
 | Kernel | MH/s (round 1 / round 2) | Power |
 | --- | --- | --- |
@@ -164,9 +164,9 @@ Poseidon2 (Quantus/Unmineable) kernel, measured on the same RX
 | `qhash_poseidon_v6s.cl` | 211.1 / 211.1 | ~116 W |
 | `qhash_poseidon_v7s.cl` | 234.2 / 234.2 | ~108 W |
 
-Live on the idle miner at the same lock: ~227 MH/s at ~122 W with
-memory clock at its lowest (96 MHz) DPM level — memory bandwidth
-is not on the hot path.
+Live on the idle miner at the same lock: ~227 MH/s at ~122 W, with
+the memory clock at its lowest (96 MHz) DPM level. Memory
+bandwidth is not on the hot path.
 
 The status line reports three figures: `rate` (scanned nonces per active
 second), `kernel` (nonces per kernel-executing second) and
