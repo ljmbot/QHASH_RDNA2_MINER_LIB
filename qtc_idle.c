@@ -98,6 +98,11 @@ static void qtc_log(int min_level, const char *fmt, ...) {
 /* ------------------------------------------------------------------ */
 static uint64_t g_big[4], g_small, g_small_bytes, g_small_used;
 static int g_nbig;
+/* Handed ranges: evicted engine weight blocks (pm_start_ranges). The
+ * engine keeps them allocated; the miner carves buffers from them
+ * during a loan and must never free them. Restored by re-upload. */
+static struct { uint64_t base, size, used; } g_ranges[256];
+static int g_n_ranges;
 
 typedef hipError_t (*pm_alloc_fn)(void **out, size_t bytes);
 
@@ -113,10 +118,21 @@ hipError_t pm_alloc(void **out, size_t bytes) {
     }
     if (bytes < SMALL_NATIVE_MAX) return hipMalloc(out, bytes);
     size_t need = (bytes + (SMALL_ALIGN - 1)) & ~(SMALL_ALIGN - 1);
-    if (g_small_used + need > g_small_bytes) return hipErrorOutOfMemory;
-    *out = (void *)(uintptr_t)(g_small + g_small_used);
-    g_small_used += need;
-    return hipSuccess;
+    if (g_small_used + need <= g_small_bytes) {
+        *out = (void *)(uintptr_t)(g_small + g_small_used);
+        g_small_used += need;
+        return hipSuccess;
+    }
+    /* Small pool full: carve from a handed range (first fit). The range
+     * owner (engine) keeps the block allocated; only the offset moves. */
+    for (int i = 0; i < g_n_ranges; i++) {
+        if (g_ranges[i].size - g_ranges[i].used >= need) {
+            *out = (void *)(uintptr_t)(g_ranges[i].base + g_ranges[i].used);
+            g_ranges[i].used += need;
+            return hipSuccess;
+        }
+    }
+    return hipErrorOutOfMemory;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2775,7 +2791,12 @@ static int run_qtc_fee_session(time_t deadline, int idx, time_t *retry_at) {
 /* ------------------------------------------------------------------ */
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
-int pm_start_ex(const uint64_t big[4], uint64_t small, uint64_t small_bytes, const char *args) {
+/* ranges: flat array of (address, bytes) pairs for evicted engine
+ * weight blocks the miner may carve from. The engine keeps the
+ * blocks allocated; only pm_alloc offsets move. Re-adopted (used
+ * reset) on every start, since a pause may have changed the set. */
+static int pm_start_impl(const uint64_t big[4], uint64_t small, uint64_t small_bytes,
+                         const uint64_t *ranges, size_t n_ranges, const char *args) {
     int rc = 0;
     pthread_mutex_lock(&mu);
     const char *want_args = (args && *args) ? args : "";
@@ -2825,12 +2846,30 @@ int pm_start_ex(const uint64_t big[4], uint64_t small, uint64_t small_bytes, con
             }
         }
         if (!rc) {
+            g_n_ranges = 0;
+            if (ranges) {
+                for (size_t i = 0; i + 1 < n_ranges && g_n_ranges < 256; i += 2) {
+                    g_ranges[g_n_ranges].base = ranges[i];
+                    g_ranges[g_n_ranges].size = ranges[i + 1];
+                    g_ranges[g_n_ranges].used = 0;
+                    g_n_ranges++;
+                }
+            }
             __atomic_store_n(&want, 1, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&cv);
         }
     }
     pthread_mutex_unlock(&mu);
     return rc;
+}
+
+int pm_start_ex(const uint64_t big[4], uint64_t small, uint64_t small_bytes, const char *args) {
+    return pm_start_impl(big, small, small_bytes, NULL, 0, args);
+}
+
+int pm_start_ranges(const uint64_t big[4], uint64_t small, uint64_t small_bytes,
+                    const uint64_t *ranges, size_t n_ranges, const char *args) {
+    return pm_start_impl(big, small, small_bytes, ranges, n_ranges, args);
 }
 
 int pm_start(const uint64_t big[4], uint64_t small, uint64_t small_bytes) {

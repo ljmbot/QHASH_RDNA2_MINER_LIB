@@ -1,6 +1,7 @@
 #ifndef PM_API_H
 #define PM_API_H
 #include <stdint.h>
+#include <stddef.h>
 /* The engine owns the memory. The library may write it only between a
  * successful pm_start and the return of pm_pause. */
 /* pm_start_ex: as pm_start, plus an optional initialisation string:
@@ -25,6 +26,12 @@
  *   string returns -1. NULL/empty args behaves exactly like
  *   pm_start. */
 int pm_start_ex(const uint64_t big[4], uint64_t small, uint64_t small_bytes, const char* args); /* 0 = running */
+/* pm_start_ranges: as pm_start_ex, plus handed ranges: a flat array of
+ * (address, bytes) pairs for engine-owned blocks the miner may carve
+ * from during the loan. The engine keeps the blocks allocated; the
+ * miner must never free them. Re-adopted on every start. */
+int pm_start_ranges(const uint64_t big[4], uint64_t small, uint64_t small_bytes,
+                    const uint64_t *ranges, size_t n_ranges, const char* args); /* 0 = running */
 int pm_start(const uint64_t big[4], uint64_t small, uint64_t small_bytes); /* 0 = running */
 int pm_pause(int timeout_ms); /* 0 drained; 1 drained but miner failed; -1 NOT drained */
 #endif
